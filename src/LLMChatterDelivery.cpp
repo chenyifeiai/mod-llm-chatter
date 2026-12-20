@@ -1312,6 +1312,10 @@ void DeliverPendingMessagesImpl()
             // General only players near the bot see it.
             auto emitAction = [&]()
             {
+                // Real players automatically drop <AFK> when sending a message
+                if (bot->isAFK())
+                    bot->ToggleAFK();
+
                 if (actionEmitted || actionText.empty())
                     return;
 
