@@ -848,6 +848,7 @@ public:
               "LLMChatterPlayerScript",
               {PLAYERHOOK_ON_LOGIN,
                PLAYERHOOK_ON_UPDATE,
+               PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT,
                PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT,
                PLAYERHOOK_ON_UPDATE_ZONE,
                PLAYERHOOK_ON_UPDATE_AREA,
@@ -861,6 +862,13 @@ public:
 
         if (!player)
             return;
+
+        // Soulcore: auto-join every real player & bot into their faction's "世界" channel
+        if (ChannelMgr* cMgr = ChannelMgr::forTeam(player->GetTeamId()))
+            if (Channel* worldCh = cMgr->GetJoinChannel("世界", 0))
+                if (!worldCh->IsOn(player->GetGUID()))
+                    worldCh->JoinChannel(player, "");
+
         if (IsPlayerBot(player))
         {
             QueueLateBotRejoin(player);
@@ -940,8 +948,56 @@ public:
         Channel* channel) override
     {
         if (!sLLMChatterConfig
-            || !sLLMChatterConfig->IsEnabled()
-            || !sLLMChatterConfig->_generalChannelEnable
+            || !sLLMChatterConfig->IsEnabled())
+            return true;
+
+        // Soulcore: capture real-player World channel & General LFG/Q&A into llm_world_inbox
+        if (player && !IsPlayerBot(player) && channel && language != LANG_ADDON && !msg.empty())
+        {
+            std::string const& chName = channel->GetName();
+            bool isWorldCh = (chName == "世界");
+            bool isGeneralCh = (channel->GetChannelId() == ChatChannelId::GENERAL);
+            if (isWorldCh || isGeneralCh)
+            {
+                bool shouldCapture = isWorldCh;
+                if (!shouldCapture && isGeneralCh)
+                {
+                    static char const* const kKeywords[] = {
+                        "?", "？", "在哪", "怎么", "任务", "哪儿", "谁知道",
+                        "来T", "来t", "来奶", "来治疗", "求组", "组队", "一起", "带", "缺", "差"
+                    };
+                    for (char const* kw : kKeywords)
+                    {
+                        if (msg.find(kw) != std::string::npos)
+                        {
+                            shouldCapture = true;
+                            break;
+                        }
+                    }
+                }
+                if (shouldCapture)
+                {
+                    std::string escName = player->GetName();
+                    CharacterDatabase.EscapeString(escName);
+                    std::string escMsg = msg;
+                    CharacterDatabase.EscapeString(escMsg);
+                    CharacterDatabase.Execute(
+                        "INSERT INTO llm_world_inbox "
+                        "(kind, player_guid, player_name, team, player_level, zone_id, map_id, message) "
+                        "VALUES ('{}', {}, '{}', {}, {}, {}, {}, '{}')",
+                        isWorldCh ? "world" : "general",
+                        player->GetGUID().GetCounter(),
+                        escName,
+                        static_cast<uint32>(player->GetTeamId()),
+                        static_cast<uint32>(player->GetLevel()),
+                        player->GetZoneId(),
+                        player->GetMapId(),
+                        escMsg);
+                }
+            }
+        }
+
+        if (!sLLMChatterConfig->_generalChannelEnable
             || !sLLMChatterConfig->_useGeneralChatReact)
             return true;
 
@@ -1222,6 +1278,51 @@ public:
             false
         );
 
+        return true;
+    }
+
+    bool OnPlayerCanUseChat(
+        Player* player, uint32 /*type*/,
+        uint32 language, std::string& msg,
+        Player* receiver) override
+    {
+        if (!sLLMChatterConfig || !sLLMChatterConfig->IsEnabled())
+            return true;
+        if (!player || !receiver || IsPlayerBot(player) || !IsPlayerBot(receiver))
+            return true;
+        if (language == LANG_ADDON || msg.empty())
+            return true;
+
+        std::string escPName = player->GetName();
+        CharacterDatabase.EscapeString(escPName);
+        std::string escBName = receiver->GetName();
+        CharacterDatabase.EscapeString(escBName);
+        std::string escMsg = msg;
+        CharacterDatabase.EscapeString(escMsg);
+
+        Map* bMap = receiver->GetMap();
+        bool bInInst = bMap && bMap->Instanceable();
+
+        CharacterDatabase.Execute(
+            "INSERT INTO llm_world_inbox "
+            "(kind, player_guid, player_name, team, player_level, zone_id, map_id, "
+            "target_bot_guid, target_bot_name, bot_in_combat, bot_in_instance, bot_in_group, "
+            "bot_level, bot_zone_id, message) "
+            "VALUES ('whisper', {}, '{}', {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, '{}')",
+            player->GetGUID().GetCounter(),
+            escPName,
+            static_cast<uint32>(player->GetTeamId()),
+            static_cast<uint32>(player->GetLevel()),
+            player->GetZoneId(),
+            player->GetMapId(),
+            receiver->GetGUID().GetCounter(),
+            escBName,
+            receiver->IsInCombat() ? 1 : 0,
+            bInInst ? 1 : 0,
+            receiver->GetGroup() ? 1 : 0,
+            static_cast<uint32>(receiver->GetLevel()),
+            receiver->GetZoneId(),
+            escMsg);
         return true;
     }
 

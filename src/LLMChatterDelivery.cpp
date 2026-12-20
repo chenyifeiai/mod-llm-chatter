@@ -442,6 +442,177 @@ void FinalizeDroppedMessage(
 }
 } // namespace
 
+
+namespace
+{
+static void DeliverSoulcoreWorldOutbox()
+{
+    static time_t s_lastRun = 0;
+    time_t now = time(nullptr);
+    if (now == s_lastRun)
+        return;
+    s_lastRun = now;
+
+    CharacterDatabase.DirectExecute(
+        "UPDATE llm_world_outbox "
+        "SET status = 'expired', processed_at = NOW() "
+        "WHERE status = 'pending' "
+        "AND deliver_at < DATE_SUB(NOW(), INTERVAL 90 SECOND)");
+
+    QueryResult rows = CharacterDatabase.Query(
+        "SELECT id, action_type, bot_guid, target_guid, message "
+        "FROM llm_world_outbox "
+        "WHERE status = 'pending' AND deliver_at <= NOW() "
+        "ORDER BY priority ASC, id ASC LIMIT 4");
+    if (!rows)
+        return;
+
+    do
+    {
+        Field* f = rows->Fetch();
+        uint32 id = f[0].Get<uint32>();
+        std::string action = f[1].Get<std::string>();
+        uint32 botGuidLow = f[2].Get<uint32>();
+        uint32 targetGuidLow = f[3].Get<uint32>();
+        std::string msg = f[4].Get<std::string>();
+
+        Player* bot = ObjectAccessor::FindConnectedPlayer(
+            ObjectGuid::Create<HighGuid::Player>(botGuidLow));
+        if (!bot || !bot->IsInWorld() || !IsPlayerBot(bot))
+        {
+            CharacterDatabase.DirectExecute(
+                "UPDATE llm_world_outbox SET status='skipped', processed_at=NOW() WHERE id={}", id);
+            continue;
+        }
+
+        if (bot->isAFK())
+            bot->ToggleAFK();
+
+        Language lang = bot->GetTeamId() == TEAM_ALLIANCE ? LANG_COMMON : LANG_ORCISH;
+        bool ok = false;
+
+        if (action == "world_say")
+        {
+            if (ChannelMgr* cMgr = ChannelMgr::forTeam(bot->GetTeamId()))
+            {
+                if (Channel* ch = cMgr->GetJoinChannel("世界", 0))
+                {
+                    if (!ch->IsOn(bot->GetGUID()))
+                        ch->JoinChannel(bot, "");
+                    ch->Say(bot->GetGUID(), msg.c_str(), LANG_UNIVERSAL);
+                    ok = true;
+                }
+            }
+        }
+        else if (action == "general_say")
+        {
+            std::string exactName = GetGeneralChannelName(bot->GetZoneId());
+            if (!exactName.empty())
+            {
+                if (ChannelMgr* cMgr = ChannelMgr::forTeam(bot->GetTeamId()))
+                {
+                    for (auto const& [k, ch] : cMgr->GetChannels())
+                    {
+                        if (!ch || ch->GetName() != exactName)
+                            continue;
+                        if (!ch->IsOn(bot->GetGUID()))
+                            ch->JoinChannel(bot, "");
+                        ch->Say(bot->GetGUID(), msg.c_str(), LANG_UNIVERSAL);
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        else if (action == "whisper")
+        {
+            Player* target = ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
+            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId() && !msg.empty())
+            {
+                bot->Whisper(msg, lang, target);
+                ok = true;
+            }
+        }
+        else if (action == "group_invite")
+        {
+            Player* target = ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
+            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId()
+                && bot->IsAlive() && !bot->InBattleground() && !bot->IsInCombat())
+            {
+                if (!msg.empty())
+                    bot->Whisper(msg, lang, target);
+
+                if (Group* tGrp = target->GetGroup())
+                {
+                    if (!tGrp->IsFull() && !bot->GetGroup())
+                    {
+                        tGrp->AddMember(bot);
+                        if (PlayerbotAI* bAI = GET_PLAYERBOT_AI(bot))
+                            bAI->SetMaster(target);
+                        ok = true;
+                    }
+                }
+                else if (!target->GetGroupInvite())
+                {
+                    Group* grp = bot->GetGroup();
+                    if (!grp && bot->GetGroupInvite() && bot->GetGroupInvite()->GetLeaderGUID() == bot->GetGUID())
+                        grp = bot->GetGroupInvite();
+                    if (!grp)
+                    {
+                        grp = new Group();
+                        if (!grp->AddLeaderInvite(bot) || !grp->AddInvite(target))
+                        {
+                            delete grp;
+                            grp = nullptr;
+                        }
+                    }
+                    else if (!grp->IsFull())
+                    {
+                        if (!grp->AddInvite(target))
+                            grp = nullptr;
+                    }
+                    else
+                    {
+                        grp = nullptr;
+                    }
+
+                    if (grp)
+                    {
+                        WorldPacket data(SMSG_GROUP_INVITE, 10);
+                        data << uint8(1);
+                        data << bot->GetName();
+                        data << uint32(0);
+                        data << uint8(0);
+                        data << uint32(0);
+                        target->SendDirectMessage(&data);
+                        ok = true;
+                    }
+                }
+            }
+        }
+        else if (action == "guild_invite")
+        {
+            Player* target = ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
+            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId()
+                && !target->GetGuildId() && bot->GetGuild())
+            {
+                if (!msg.empty())
+                    bot->Whisper(msg, lang, target);
+                bot->GetGuild()->HandleInviteMember(bot->GetSession(), target->GetName());
+                ok = true;
+            }
+        }
+
+        CharacterDatabase.DirectExecute(
+            "UPDATE llm_world_outbox SET status='{}', processed_at=NOW() WHERE id={}",
+            ok ? "delivered" : "skipped", id);
+    } while (rows->NextRow());
+}
+}
+
 void DeliverPendingMessagesImpl()
 {
     time_t now = time(nullptr);
@@ -465,6 +636,8 @@ void DeliverPendingMessagesImpl()
         "WHERE delivered = 0 "
         "AND deliver_at < DATE_SUB(NOW(), "
         "INTERVAL 60 SECOND)");
+
+    DeliverSoulcoreWorldOutbox();
 
     QueryResult result;
     // Rows due in the same second (a party conversation
