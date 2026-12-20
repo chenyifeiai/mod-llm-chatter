@@ -497,7 +497,7 @@ static void DeliverSoulcoreWorldOutbox()
             {
                 if (Channel* ch = cMgr->GetJoinChannel("世界", 0))
                 {
-                    if (!ch->IsOn(bot->GetGUID()))
+                    if (!IsPlayerInChannel(bot, ch))
                         ch->JoinChannel(bot, "");
                     ch->Say(bot->GetGUID(), msg.c_str(), LANG_UNIVERSAL);
                     ok = true;
@@ -515,7 +515,7 @@ static void DeliverSoulcoreWorldOutbox()
                     {
                         if (!ch || ch->GetName() != exactName)
                             continue;
-                        if (!ch->IsOn(bot->GetGUID()))
+                        if (!IsPlayerInChannel(bot, ch))
                             ch->JoinChannel(bot, "");
                         ch->Say(bot->GetGUID(), msg.c_str(), LANG_UNIVERSAL);
                         ok = true;

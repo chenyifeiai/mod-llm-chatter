@@ -866,7 +866,7 @@ public:
         // Soulcore: auto-join every real player & bot into their faction's "世界" channel
         if (ChannelMgr* cMgr = ChannelMgr::forTeam(player->GetTeamId()))
             if (Channel* worldCh = cMgr->GetJoinChannel("世界", 0))
-                if (!worldCh->IsOn(player->GetGUID()))
+                if (!IsPlayerInChannel(player, worldCh))
                     worldCh->JoinChannel(player, "");
 
         if (IsPlayerBot(player))
