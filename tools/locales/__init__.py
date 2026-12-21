@@ -14,7 +14,7 @@ chatter_shared.py fall back to English per lookup.
 
 from typing import Any, Dict
 
-from . import deDE, esES, frFR, koKR, ruRU
+from . import deDE, esES, frFR, koKR, ruRU, zhCN
 
 LOCALE_MODULES = {
     "ruRU": ruRU,
@@ -22,6 +22,7 @@ LOCALE_MODULES = {
     "deDE": deDE,
     "esES": esES,
     "koKR": koKR,
+    "zhCN": zhCN,
 }
 
 

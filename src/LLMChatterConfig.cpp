@@ -1745,35 +1745,35 @@ void LLMChatterConfig::LoadConfig()
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "MirrorChance", 80),
+                "MirrorChance", 10),
             100u);
     _emoteMirrorCooldown =
         GetChatterOption<uint32>(
             "LLMChatter.EmoteReactions."
-            "MirrorCooldown", 15);
+            "MirrorCooldown", 120);
     _emoteReactionChance =
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "ReactionChance", 80),
+                "ReactionChance", 10),
             100u);
     _emoteUngroupedBotMirrorChance =
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "UngroupedBotMirrorChance", 80),
+                "UngroupedBotMirrorChance", 10),
             100u);
     _emoteUngroupedBotVerbalReactionChance =
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "UngroupedBotVerbalReactionChance", 80),
+                "UngroupedBotVerbalReactionChance", 10),
             100u);
     _emoteUngroupedBotWitnessReactionChance =
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "UngroupedBotWitnessReactionChance", 50),
+                "UngroupedBotWitnessReactionChance", 5),
             100u);
     _emotePartyBotWitnessChance =
         std::min(
@@ -1785,12 +1785,12 @@ void LLMChatterConfig::LoadConfig()
         std::min(
             GetChatterOption<uint32>(
                 "LLMChatter.EmoteReactions."
-                "ObserverChance", 50),
+                "ObserverChance", 5),
             100u);
     _emoteObserverCooldown =
         GetChatterOption<uint32>(
             "LLMChatter.EmoteReactions."
-            "ObserverCooldown", 30);
+            "ObserverCooldown", 120);
     _emoteMoodSpreadChance =
         std::min(
             GetChatterOption<uint32>(

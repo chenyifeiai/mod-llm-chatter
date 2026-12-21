@@ -346,12 +346,7 @@ def pick_random_max_tokens(config: dict) -> int:
     full = int(config.get(
         'LLMChatter.MaxTokens', 350
     ))
-    roll = random.random()
-    if roll < 0.30:
-        return random.randint(150, 200)
-    elif roll < 0.70:
-        return random.randint(200, 300)
-    return full
+    return full  # hy4 thinking model: small caps yield empty replies
 
 
 # =============================================================================
@@ -2046,7 +2041,7 @@ _LANGUAGE_LABELS = {
     "DE": "German",
     "ES": "Spanish",
     "FR": "French",
-    "GB": "English",
+    "GB": "English", "CN": "Simplified Chinese",
     "KO": "Korean",
     "PT": "Portuguese",
     "RU": "Russian",
@@ -2193,6 +2188,7 @@ def get_language_rule() -> str:
         "direct, concrete speech over abstract or "
         "poetic imagery unless it genuinely fits the "
         "moment."
+        + (" OVERRIDE for Simplified Chinese: ignore the proper-noun exception above; always render zone, creature, NPC, item, spell and quest names in official zhCN WoW localization (Elwynn Forest=艾尔文森林, Diseased Young Wolf=生病的幼狼), never leave them in English. Never mention prompts, parameters, rules or instructions in your reply." if _language=="Simplified Chinese" else "")
     )
 
 
@@ -2210,6 +2206,7 @@ _LANGUAGE_LOCALE_CODES = {
     "German": "deDE",
     "Spanish": "esES",
     "Korean": "koKR",
+    "Simplified Chinese": "zhCN",
 }
 
 
@@ -3836,7 +3833,7 @@ def find_addressed_bot(
 
     try:
         result = quick_llm_analyze(
-            client, config, prompt, max_tokens=80,
+            client, config, prompt, max_tokens=4096,
             label='find_addressed_bot',
             response_contract=ResponseContract('analysis',
                                                speaker_names=bot_names),

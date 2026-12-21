@@ -26,6 +26,10 @@ from typing import Iterable, List, Optional, Sequence
 from chatter_constants import PERSONALITY_TRAITS
 from chatter_group_state import get_bot_mood_label_by_guid
 from chatter_mode import is_roleplay, resolve_player_personality
+from chatter_bot_persona_db import (
+    format_cast_snippet as _format_bot_persona_cast,
+    format_persona_line as _format_bot_persona_line,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +102,21 @@ def fallback_identity(bot_guid, bot_name, mode) -> tuple:
     ``resolve_player_personality`` derives from the name.
     """
     if not is_roleplay(mode):
+        try:
+            from chatter_shared import get_language_locale_code
+            from locales import dataset as locale_dataset
+            if get_language_locale_code() == 'zhCN':
+                zh_traits_map = locale_dataset('PERSONALITY_TRAITS').get('zhCN') or {}
+                zh_tones = locale_dataset('TONES').get('zhCN') or ()
+                if zh_traits_map:
+                    rng = random.Random(_seed_for(bot_guid, bot_name))
+                    cats = sorted(zh_traits_map.keys())
+                    chosen = rng.sample(cats, min(3, len(cats)))
+                    traits = tuple(rng.choice(zh_traits_map[c]) for c in chosen if zh_traits_map.get(c))
+                    tone = rng.choice(zh_tones) if zh_tones else ''
+                    return traits, tone
+        except Exception:
+            pass
         traits, tone = resolve_player_personality(
             bot_name, mode=mode
         )
@@ -391,6 +410,9 @@ def build_persona_block(
         )
     if persona.tone:
         lines.append(f"Your tone: {persona.tone}")
+    arch_line = _format_bot_persona_line(bot_name=persona.name)
+    if arch_line:
+        lines.append(arch_line)
     backstory_block = format_backstory_block(persona.backstory, mode)
     if backstory_block:
         lines.append(backstory_block)
@@ -414,6 +436,9 @@ def build_cast_lines(
             bits.append(f"personality: {', '.join(p.traits)}")
         if p.tone:
             bits.append(f"tone: {p.tone}")
+        arch_snip = _format_bot_persona_cast(bot_name=p.name)
+        if arch_snip:
+            bits.append(arch_snip)
         mood_line = format_mood_line(p.mood, subject='them')
         if mood_line:
             bits.append(mood_line)

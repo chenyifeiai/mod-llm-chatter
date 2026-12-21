@@ -420,7 +420,7 @@ def _screenshot_single(
             f"screenshot:#{event_id}:{bot_name}"
         ),
         label='screenshot_vision',
-        max_tokens_override=120,
+        max_tokens_override=4096,
         metadata=travel_meta,
         group_id=group_id,
         delivery_policy='filler',

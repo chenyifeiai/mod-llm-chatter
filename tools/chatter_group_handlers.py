@@ -758,7 +758,7 @@ def _maybe_raid_battle_cry(
         channel='raid',
         delay_seconds=2,
         allow_emote_fallback=False,
-        max_tokens_override=100,
+        max_tokens_override=4096,
         context=(
             f"raid-battle-cry:{cry_name}"),
         label='raid_battle_cry',
@@ -834,7 +834,7 @@ def process_group_combat_event(
                 )
             ),
             delay_seconds=1,
-            max_tokens_override=60,
+            max_tokens_override=4096,
             inject_mood=False,
             label='reaction_combat',
             bg_fallback_prompt=build_bg_combat_prompt,
@@ -2850,7 +2850,7 @@ def process_group_low_health_event(
         ),
         needs_reactor_from_db=True,
         delay_seconds=1,
-        max_tokens_override=60,
+        max_tokens_override=4096,
         inject_mood=False,
         label='reaction_low_health',
         bg_fallback_prompt=(
@@ -2882,7 +2882,7 @@ def process_group_oom_event(
         ),
         needs_reactor_from_db=True,
         delay_seconds=1,
-        max_tokens_override=60,
+        max_tokens_override=4096,
         inject_mood=False,
         label='reaction_oom',
         bg_fallback_prompt=build_bg_oom_prompt,
@@ -2916,7 +2916,7 @@ def process_group_aggro_loss_event(
         ),
         needs_reactor_from_db=True,
         delay_seconds=1,
-        max_tokens_override=60,
+        max_tokens_override=4096,
         inject_mood=False,
         label='reaction_aggro_loss',
     )

@@ -17,6 +17,7 @@ from chatter_constants import (
 from chatter_shared import (
     parse_single_response,
     parse_conversation_response,
+    localize_item_name,
     localize_quest_name,
     query_zone_quests,
     query_zone_mobs,
@@ -428,6 +429,14 @@ def process_statement(
                 db, quest_data.get('quest_name', 'a quest'),
                 quest_data.get('quest_id'),
             )
+            if quest_data.get('item1_name') and quest_data.get('item1_id'):
+                quest_data['item1_name'] = localize_item_name(
+                    db, quest_data['item1_name'], quest_data['item1_id']
+                )
+            if quest_data.get('item2_name') and quest_data.get('item2_id'):
+                quest_data['item2_name'] = localize_item_name(
+                    db, quest_data['item2_name'], quest_data['item2_id']
+                )
         else:
             msg_type = "plain"  # Fallback
 
@@ -435,7 +444,11 @@ def process_statement(
         item_data = _parse_trade_item_context(
             request.get('item_context')
         )
-        if not item_data:
+        if item_data:
+            item_data['item_name'] = localize_item_name(
+                db, item_data['item_name'], item_data.get('item_id')
+            )
+        else:
             logger.warning(
                 "Ambient trade queue %s has no valid inventory snapshot; "
                 "using plain",
@@ -804,6 +817,14 @@ def process_conversation(
                 db, quest_data.get('quest_name', 'a quest'),
                 quest_data.get('quest_id'),
             )
+            if quest_data.get('item1_name') and quest_data.get('item1_id'):
+                quest_data['item1_name'] = localize_item_name(
+                    db, quest_data['item1_name'], quest_data['item1_id']
+                )
+            if quest_data.get('item2_name') and quest_data.get('item2_id'):
+                quest_data['item2_name'] = localize_item_name(
+                    db, quest_data['item2_name'], quest_data['item2_id']
+                )
         else:
             msg_type = "plain"
 
@@ -811,7 +832,11 @@ def process_conversation(
         item_data = _parse_trade_item_context(
             request.get('item_context')
         )
-        if not item_data:
+        if item_data:
+            item_data['item_name'] = localize_item_name(
+                db, item_data['item_name'], item_data.get('item_id')
+            )
+        else:
             logger.warning(
                 "Ambient trade queue %s has no valid inventory snapshot; "
                 "using plain",

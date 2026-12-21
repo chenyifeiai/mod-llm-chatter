@@ -1,6 +1,7 @@
 """DB/query helpers extracted from chatter_shared (N15/N16)."""
 
 import logging
+import re
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -844,6 +845,28 @@ def insert_chat_message(
     battleground crowd) MUST pass it explicitly ('raid'/'bg')
     so they are not silenced by GroupChatter.Enable.
     """
+    # Ensure embedded item/quest links honor configured locale (e.g. zhCN)
+    if message and ('|Hitem:' in message or '|Hquest:' in message):
+        try:
+            from chatter_shared import (
+                get_language_locale_code,
+                localize_item_name,
+                localize_quest_name,
+            )
+            if get_language_locale_code():
+                message = re.sub(
+                    r'(\|Hitem:(\d+):[^|]*\|h\[)([^\]]+)(\]\|h\|r)',
+                    lambda m: m.group(1) + localize_item_name(db, m.group(3), int(m.group(2))) + m.group(4),
+                    message,
+                )
+                message = re.sub(
+                    r'(\|Hquest:(\d+):[^|]*\|h\[)([^\]]+)(\]\|h\|r)',
+                    lambda m: m.group(1) + localize_quest_name(db, m.group(3), int(m.group(2))) + m.group(4),
+                    message,
+                )
+        except Exception:
+            logger.debug("Link localization pass skipped", exc_info=True)
+
     if owner_subsystem is None:
         if channel in ('party', 'raid'):
             # Group is the dominant party/raid producer.

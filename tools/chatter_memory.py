@@ -37,6 +37,11 @@ from chatter_member_gender import (
     get_genders_by_guid,
 )
 from chatter_structured import ResponseContract
+from chatter_openviking import (
+    enqueue_memory_write as _ov_enqueue_write,
+    is_enabled as _ov_is_enabled,
+    recall_memories as _ov_recall_memories,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -732,7 +737,20 @@ def _insert_memory(
             companions[:255] or None,
         ),
     )
+    row_id = getattr(cursor, 'lastrowid', None)
     conn.commit()
+    if active and _ov_is_enabled():
+        z_id = context.get('zone_id')
+        _ov_enqueue_write(
+            bot_guid=bot_guid,
+            player_guid=player_guid,
+            memory_type=memory_type,
+            memory_text=memory_text,
+            mood=mood or '',
+            zone_name=get_zone_name(z_id) if z_id else '',
+            companions=companions[:255] if companions else '',
+            row_id=row_id,
+        )
     return True
 
 
@@ -1287,8 +1305,20 @@ def flush_session_memories(
         # Activate rows from THIS session, then prune, as
         # one owner of the pair's journal.
         try:
+            promoted_for_ov = []
             with _journal_lock(bot_guid, player_guid):
                 cursor = db.cursor()
+                if _ov_is_enabled(config):
+                    cursor.execute(
+                        "SELECT id, memory_type, memory, mood, zone_id, companions, created_at"
+                        " FROM llm_bot_memories"
+                        " WHERE group_id = %s"
+                        "   AND bot_guid = %s"
+                        "   AND active = 0"
+                        "   AND session_start = %s",
+                        (group_id, bot_guid, session_start),
+                    )
+                    promoted_for_ov = cursor.fetchall()
                 cursor.execute(
                     "UPDATE llm_bot_memories"
                     " SET active = 1"
@@ -1302,6 +1332,26 @@ def flush_session_memories(
                 db.commit()
                 _prune_to_cap(
                     cursor, db, bot_guid, player_guid, max_per,
+                )
+            for ov_row in promoted_for_ov:
+                if isinstance(ov_row, dict):
+                    r_id, r_type, r_mem, r_mood, r_zone, r_comp, r_created = (
+                        ov_row.get('id'), ov_row.get('memory_type'), ov_row.get('memory'),
+                        ov_row.get('mood'), ov_row.get('zone_id'), ov_row.get('companions'),
+                        ov_row.get('created_at'),
+                    )
+                else:
+                    r_id, r_type, r_mem, r_mood, r_zone, r_comp, r_created = ov_row
+                _ov_enqueue_write(
+                    bot_guid=bot_guid,
+                    player_guid=player_guid,
+                    memory_type=r_type,
+                    memory_text=r_mem,
+                    mood=r_mood or '',
+                    zone_name=get_zone_name(r_zone) if r_zone else '',
+                    companions=r_comp or '',
+                    row_id=r_id,
+                    created_at=r_created,
                 )
             if rows_activated > 0:
                 logger.debug(
@@ -1408,7 +1458,19 @@ def activate_orphaned_memories(
             )
             elapsed = max_created - min_start
             if elapsed >= session_seconds:
+                promoted_for_ov = []
                 with _journal_lock(b_guid, p_guid):
+                    if _ov_is_enabled():
+                        cursor.execute(
+                            "SELECT id, memory_type, memory, mood, zone_id, companions, created_at"
+                            " FROM llm_bot_memories"
+                            " WHERE group_id = %s"
+                            "   AND bot_guid = %s"
+                            "   AND player_guid = %s"
+                            "   AND active = 0",
+                            (g_id, b_guid, p_guid),
+                        )
+                        promoted_for_ov = cursor.fetchall()
                     cursor.execute(
                         "UPDATE llm_bot_memories"
                         " SET active = 1"
@@ -1423,6 +1485,26 @@ def activate_orphaned_memories(
                     _prune_to_cap(
                         db.cursor(), db, b_guid, p_guid,
                         int(max_per),
+                    )
+                for ov_row in promoted_for_ov:
+                    if isinstance(ov_row, dict):
+                        r_id, r_type, r_mem, r_mood, r_zone, r_comp, r_created = (
+                            ov_row.get('id'), ov_row.get('memory_type'), ov_row.get('memory'),
+                            ov_row.get('mood'), ov_row.get('zone_id'), ov_row.get('companions'),
+                            ov_row.get('created_at'),
+                        )
+                    else:
+                        r_id, r_type, r_mem, r_mood, r_zone, r_comp, r_created = ov_row
+                    _ov_enqueue_write(
+                        bot_guid=b_guid,
+                        player_guid=p_guid,
+                        memory_type=r_type,
+                        memory_text=r_mem,
+                        mood=r_mood or '',
+                        zone_name=get_zone_name(r_zone) if r_zone else '',
+                        companions=r_comp or '',
+                        row_id=r_id,
+                        created_at=r_created,
                     )
             else:
                 cursor.execute(
@@ -1567,7 +1649,18 @@ def insert_first_meeting(
                 bot_guid, player_guid,
             ),
         )
+        inserted = cursor.rowcount > 0
         db.commit()
+        if inserted and _ov_is_enabled():
+            _ov_enqueue_write(
+                bot_guid=bot_guid,
+                player_guid=player_guid,
+                memory_type='first_meeting',
+                memory_text=text,
+                mood='warm',
+                zone_name=zone_name or '',
+                companions='',
+            )
     finally:
         cursor.close()
 
@@ -1627,6 +1720,7 @@ def get_bot_memories(
     present=None,
     shown=True,
     config=None,
+    query_text=None,
 ):
     """Retrieve the active memories that best fit the
     moment for a bot-player pair.
@@ -1647,6 +1741,19 @@ def get_bot_memories(
     Ages are computed in SQL against the DB clock. Returns
     strings with the age in front (may be empty).
     """
+    if shown and _ov_is_enabled(config):
+        ov_hits = _ov_recall_memories(
+            bot_guid=bot_guid,
+            player_guid=player_guid,
+            query_text=query_text,
+            count=count,
+            exclude_first_meeting=exclude_first_meeting,
+            zone_name=get_zone_name(zone_id) if zone_id else None,
+            present=present,
+            config=config,
+        )
+        if ov_hits:
+            return ov_hits
     try:
         zone_id = int(zone_id or 0)
         map_id = int(map_id or 0)

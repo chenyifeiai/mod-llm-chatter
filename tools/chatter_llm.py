@@ -395,6 +395,12 @@ def get_llm_client(config):
 def _call_target(client, prompt, config, provider, model, max_tokens,
                  temperature, label, metadata, response_contract, free_text):
     """One request boundary after main/auxiliary target resolution."""
+    try:
+        min_max_tokens = int(config.get('LLMChatter.MinMaxTokens', 2048))
+    except (TypeError, ValueError):
+        min_max_tokens = 2048
+    if min_max_tokens > 0 and max_tokens < min_max_tokens:
+        max_tokens = min_max_tokens
     t0 = time.monotonic()
     result = None
     enabled = structured_output_enabled(config)

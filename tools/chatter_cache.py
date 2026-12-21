@@ -446,7 +446,7 @@ def refill_precache_pool(db, client, config):
             # Call LLM
             response = call_llm(
                 client, prompt, config,
-                max_tokens_override=60,
+                max_tokens_override=4096,
                 context=(
                     f"precache:{cat}"
                     f":{bot_name}"

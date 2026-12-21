@@ -3728,7 +3728,7 @@ LLMChatter.ActionAsEmote.Enable = 1
 #       Lower values improve speed on smaller models.
 #       Default: 20
 #
-LLMChatter.EmoteChance = 20
+LLMChatter.EmoteChance = 5
 
 #
 #   LLMChatter.RaceLoreChance
@@ -3764,6 +3764,7 @@ LLMChatter.ConversationPacing = 1.0
 #       Default: 350
 #
 LLMChatter.MaxTokens = 350
+LLMChatter.MinMaxTokens = 2048
 
 #
 #   LLMChatter.ConversationMaxTokens
@@ -4882,7 +4883,7 @@ LLMChatter.EmoteReactions.Enable = 1
 #       Also used for NPC mirror chance.
 #       Default: 80
 #
-LLMChatter.EmoteReactions.MirrorChance = 80
+LLMChatter.EmoteReactions.MirrorChance = 10
 
 #
 #   LLMChatter.EmoteReactions.MirrorCooldown
@@ -4892,7 +4893,7 @@ LLMChatter.EmoteReactions.MirrorChance = 80
 #       Grouped and ungrouped bot verbal cooldowns use twice this value.
 #       Default: 15
 #
-LLMChatter.EmoteReactions.MirrorCooldown = 15
+LLMChatter.EmoteReactions.MirrorCooldown = 120
 
 #
 #   LLMChatter.EmoteReactions.ReactionChance
@@ -4900,7 +4901,7 @@ LLMChatter.EmoteReactions.MirrorCooldown = 15
 #       verbal LLM comment after a social emote is directed at it.
 #       Default: 80
 #
-LLMChatter.EmoteReactions.ReactionChance = 80
+LLMChatter.EmoteReactions.ReactionChance = 10
 
 #
 #   LLMChatter.EmoteReactions.UngroupedBotMirrorChance
@@ -4909,7 +4910,7 @@ LLMChatter.EmoteReactions.ReactionChance = 80
 #       MirrorCooldown.
 #       Default: 80
 #
-LLMChatter.EmoteReactions.UngroupedBotMirrorChance = 80
+LLMChatter.EmoteReactions.UngroupedBotMirrorChance = 10
 
 #
 #   LLMChatter.EmoteReactions.UngroupedBotVerbalReactionChance
@@ -4918,7 +4919,7 @@ LLMChatter.EmoteReactions.UngroupedBotMirrorChance = 80
 #       and bot cooldown is twice MirrorCooldown.
 #       Default: 80
 #
-LLMChatter.EmoteReactions.UngroupedBotVerbalReactionChance = 80
+LLMChatter.EmoteReactions.UngroupedBotVerbalReactionChance = 10
 
 #
 #   LLMChatter.EmoteReactions.UngroupedBotWitnessReactionChance
@@ -4927,7 +4928,7 @@ LLMChatter.EmoteReactions.UngroupedBotVerbalReactionChance = 80
 #       verbally react. The witnesses share the original emote context.
 #       Default: 50
 #
-LLMChatter.EmoteReactions.UngroupedBotWitnessReactionChance = 50
+LLMChatter.EmoteReactions.UngroupedBotWitnessReactionChance = 5
 
 #
 #   LLMChatter.EmoteReactions.ObserverChance
@@ -4937,7 +4938,7 @@ LLMChatter.EmoteReactions.UngroupedBotWitnessReactionChance = 50
 #       chimes in; the target keeps its own reaction).
 #       Default: 50
 #
-LLMChatter.EmoteReactions.ObserverChance = 50
+LLMChatter.EmoteReactions.ObserverChance = 5
 
 #
 #   LLMChatter.EmoteReactions.PartyObserverExchangeChance [BRIDGE]
@@ -4965,7 +4966,7 @@ LLMChatter.EmoteReactions.PartyBotWitnessChance = 30
 #       observer comment.
 #       Default: 30
 #
-LLMChatter.EmoteReactions.ObserverCooldown = 30
+LLMChatter.EmoteReactions.ObserverCooldown = 120
 
 #
 #   LLMChatter.EmoteReactions.MoodSpreadChance [SERVER]

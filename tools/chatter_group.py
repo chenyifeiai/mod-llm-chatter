@@ -2115,6 +2115,7 @@ def process_group_player_msg_event(
                     zone_id=zone_id, map_id=map_id,
                     present=all_names,
                     config=config,
+                    query_text=player_message,
                 )
                 if not msg_memories:
                     msg_memories = None

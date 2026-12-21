@@ -109,6 +109,8 @@ from chatter_letters import (
     rumors_enabled,
 )
 from chatter_structured import structured_output_enabled
+from chatter_openviking import configure as configure_openviking
+from chatter_bot_persona_db import configure as configure_bot_persona
 
 # Configure logging
 logging.basicConfig(
@@ -1112,24 +1114,58 @@ def process_single_event(event, client, config):
                         (gid,)
                     )
                     if not cursor.fetchone():
-                        _defer_or_expire_orphan(
-                            cursor, db, event,
-                            _config_int(
-                                config,
-                                'LLMChatter.Bridge.'
-                                'GroupSetupGraceSeconds',
-                                _GROUP_SETUP_GRACE_DEFAULT,
-                                minimum=0,
-                            ),
-                            _config_int(
-                                config,
-                                'LLMChatter.Bridge.'
-                                'GroupSetupRetrySeconds',
-                                _GROUP_SETUP_RETRY_DEFAULT,
-                                minimum=1,
-                            ),
-                        )
-                        return False
+                        bootstrapped = 0
+                        try:
+                            cursor.execute(
+                                "SELECT c.guid, c.name, c.zone, c.map "
+                                "FROM group_member gm "
+                                "JOIN characters c ON c.guid = gm.memberGuid "
+                                "JOIN acore_auth.account a ON a.id = c.account "
+                                "WHERE gm.guid = %s AND a.username LIKE 'RNDBOT%%'",
+                                (gid,),
+                            )
+                            gbots = cursor.fetchall()
+                            if gbots:
+                                from chatter_group_state import assign_bot_traits
+                                for gb in gbots:
+                                    b_guid = gb['guid'] if isinstance(gb, dict) else gb[0]
+                                    b_name = gb['name'] if isinstance(gb, dict) else gb[1]
+                                    b_zone = gb['zone'] if isinstance(gb, dict) else gb[2]
+                                    b_map = gb['map'] if isinstance(gb, dict) else gb[3]
+                                    assign_bot_traits(
+                                        db, gid, b_guid, b_name,
+                                        zone=b_zone, map_id=b_map, config=config,
+                                    )
+                                    bootstrapped += 1
+                                db.commit()
+                                logger.info(
+                                    "[GroupTraits] Auto-bootstrapped %d bot(s) for group %s",
+                                    bootstrapped, gid,
+                                )
+                        except Exception:
+                            logger.warning(
+                                "[GroupTraits] Auto-bootstrap failed for group %s",
+                                gid, exc_info=True,
+                            )
+                        if bootstrapped == 0:
+                            _defer_or_expire_orphan(
+                                cursor, db, event,
+                                _config_int(
+                                    config,
+                                    'LLMChatter.Bridge.'
+                                    'GroupSetupGraceSeconds',
+                                    _GROUP_SETUP_GRACE_DEFAULT,
+                                    minimum=0,
+                                ),
+                                _config_int(
+                                    config,
+                                    'LLMChatter.Bridge.'
+                                    'GroupSetupRetrySeconds',
+                                    _GROUP_SETUP_RETRY_DEFAULT,
+                                    minimum=1,
+                                ),
+                            )
+                            return False
                 else:
                     logger.warning(
                         "bot_group_* event %s has"
@@ -1536,6 +1572,10 @@ def main():
     while config.get('LLMChatter.Enable', '0') != '1':
         time.sleep(60)
         config = parse_config(args.config)
+
+    # Configure OpenViking long-term memory backend (if enabled)
+    configure_openviking(config)
+    configure_bot_persona(config)
 
     # Apply config-driven settings to shared module
     set_race_lore_chance(int(config.get(

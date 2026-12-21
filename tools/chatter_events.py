@@ -814,7 +814,7 @@ def process_zone_intrusion_event(
         event_id=event.get('id'),
         # Room to finish the sentence: a reply cut at the token
         # limit would be yelled mid-word.
-        max_tokens_override=100,
+        max_tokens_override=4096,
         allow_emote_fallback=False,
         label='reaction_zone_intrusion',
     )

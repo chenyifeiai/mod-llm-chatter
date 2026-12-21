@@ -598,7 +598,7 @@ def _generate_farewell(
     try:
         response = call_llm(
             client, prompt, config,
-            max_tokens_override=60,
+            max_tokens_override=4096,
             context=f"farewell:{bot_name}",
             label='group_farewell',
             free_text=True,
