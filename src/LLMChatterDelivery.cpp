@@ -629,10 +629,15 @@ void DeliverPendingMessagesImpl()
             ++it;
     }
 
-    MarkUndeliveredMessagesBySelect(
-        "delivered = 0 AND deliver_at < DATE_SUB(NOW(), INTERVAL 60 SECOND)",
-        "expired_before_delivery",
-        true);
+    static time_t sLastExpiredDeliverySweep = 0;
+    if (now - sLastExpiredDeliverySweep >= 15)
+    {
+        sLastExpiredDeliverySweep = now;
+        MarkUndeliveredMessagesBySelect(
+            "delivered = 0 AND deliver_at < DATE_SUB(NOW(), INTERVAL 60 SECOND)",
+            "expired_before_delivery",
+            true);
+    }
 
     DeliverSoulcoreWorldOutbox();
 

@@ -28,6 +28,7 @@
 #include "SpellInfo.h"
 #include "StringFormat.h"
 #include "Transport.h"
+#include <chrono>
 #include "Unit.h"
 #include "Util.h"
 #include "World.h"
@@ -3319,20 +3320,32 @@ void MarkUndeliveredMessagesBySelect(
     if (whereClause.empty())
         return;
 
+    auto const t0 = std::chrono::steady_clock::now();
     QueryResult res = CharacterDatabase.Query(
         "SELECT id FROM llm_chatter_messages WHERE {} ORDER BY id ASC LIMIT 500",
         whereClause);
+    auto const selectMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
     if (!res)
+    {
+        if (selectMs >= 50)
+            LOG_INFO("server.worldserver", "[PerfProbe][LLMChatterDB] slow SELECT={}ms rows=0 where={}", selectMs, whereClause);
         return;
+    }
 
     std::string idList;
+    uint32 rowCount = 0;
     do
     {
         uint64 const id = (*res)[0].Get<uint64>();
         if (!idList.empty())
             idList.push_back(',');
         idList += std::to_string(id);
+        ++rowCount;
     } while (res->NextRow());
+
+    if (selectMs >= 50)
+        LOG_INFO("server.worldserver", "[PerfProbe][LLMChatterDB] slow SELECT={}ms rows={} where={}", selectMs, rowCount, whereClause);
 
     if (idList.empty())
         return;
@@ -3343,7 +3356,7 @@ void MarkUndeliveredMessagesBySelect(
     if (dropReason && dropReason[0] != '\0')
         setClause += ", drop_reason = '" + EscapeString(dropReason) + "'";
 
-    CharacterDatabase.DirectExecute(
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_messages SET {} WHERE id IN ({}) AND delivered = 0 ORDER BY id ASC",
         setClause, idList);
 }
