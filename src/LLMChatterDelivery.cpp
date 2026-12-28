@@ -629,13 +629,10 @@ void DeliverPendingMessagesImpl()
             ++it;
     }
 
-    CharacterDatabase.DirectExecute(
-        "UPDATE llm_chatter_messages "
-        "SET delivered = 1, delivered_at = NOW(), "
-        "drop_reason = 'expired_before_delivery' "
-        "WHERE delivered = 0 "
-        "AND deliver_at < DATE_SUB(NOW(), "
-        "INTERVAL 60 SECOND)");
+    MarkUndeliveredMessagesBySelect(
+        "delivered = 0 AND deliver_at < DATE_SUB(NOW(), INTERVAL 60 SECOND)",
+        "expired_before_delivery",
+        true);
 
     DeliverSoulcoreWorldOutbox();
 

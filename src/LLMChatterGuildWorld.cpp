@@ -304,15 +304,10 @@ void SweepHeldFollowUps(time_t now)
     sLastHeldFollowUpSweep = now;
     // A greeting that expired in the queue never reaches delivery, so
     // its follow-up would otherwise stay held.
-    CharacterDatabase.Execute(
-        "UPDATE llm_chatter_messages m "
-        "JOIN llm_chatter_events e ON e.id = m.event_id "
-        "SET m.delivered = 1, m.delivered_at = NOW(), "
-        "m.drop_reason = 'meet_greeting_not_delivered' "
-        "WHERE m.delivered = 0 AND m.deliver_at IS NULL "
-        "AND e.event_type = 'guild_meet_greeting' "
-        "AND e.created_at < DATE_SUB(NOW(), INTERVAL {} SECOND)",
-        kHeldFollowUpTimeoutSeconds);
+    MarkUndeliveredMessagesBySelect(
+        "delivered = 0 AND deliver_at IS NULL AND event_id IN (SELECT id FROM llm_chatter_events WHERE event_type = 'guild_meet_greeting' AND created_at < DATE_SUB(NOW(), INTERVAL " + std::to_string(kHeldFollowUpTimeoutSeconds) + " SECOND))",
+        "meet_greeting_not_delivered",
+        true);
 }
 
 // ------------------------------------------------------------------

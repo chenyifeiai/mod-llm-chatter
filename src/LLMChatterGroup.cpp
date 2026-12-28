@@ -1236,17 +1236,9 @@ void CleanupGroupSession(uint32 groupId)
         ")",
         groupId);
 
-    // Mark undelivered messages for all group
-    // bots as delivered
-    CharacterDatabase.Execute(
-        "UPDATE llm_chatter_messages "
-        "SET delivered = 1 "
-        "WHERE delivered = 0 "
-        "AND bot_guid IN ("
-        "SELECT bot_guid "
-        "FROM llm_group_bot_traits "
-        "WHERE group_id = {})",
-        groupId);
+    // Mark undelivered messages for all group bots as delivered in ascending PK order
+    MarkUndeliveredMessagesBySelect(
+        "delivered = 0 AND bot_guid IN (SELECT bot_guid FROM llm_group_bot_traits WHERE group_id = " + std::to_string(groupId) + ")");
 
     CharacterDatabase.Execute(
         "DELETE FROM llm_group_bot_traits "

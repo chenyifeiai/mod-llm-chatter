@@ -3310,3 +3310,40 @@ void RecordPartyChatGateActivity(
             gap);
     }
 }
+
+void MarkUndeliveredMessagesBySelect(
+    std::string const& whereClause,
+    char const* dropReason,
+    bool setDeliveredAt)
+{
+    if (whereClause.empty())
+        return;
+
+    QueryResult res = CharacterDatabase.Query(
+        "SELECT id FROM llm_chatter_messages WHERE {} ORDER BY id ASC LIMIT 500",
+        whereClause);
+    if (!res)
+        return;
+
+    std::string idList;
+    do
+    {
+        uint64 const id = (*res)[0].Get<uint64>();
+        if (!idList.empty())
+            idList.push_back(',');
+        idList += std::to_string(id);
+    } while (res->NextRow());
+
+    if (idList.empty())
+        return;
+
+    std::string setClause = "delivered = 1";
+    if (setDeliveredAt)
+        setClause += ", delivered_at = NOW()";
+    if (dropReason && dropReason[0] != '\0')
+        setClause += ", drop_reason = '" + EscapeString(dropReason) + "'";
+
+    CharacterDatabase.DirectExecute(
+        "UPDATE llm_chatter_messages SET {} WHERE id IN ({}) AND delivered = 0 ORDER BY id ASC",
+        setClause, idList);
+}

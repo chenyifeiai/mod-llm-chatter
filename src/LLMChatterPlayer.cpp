@@ -890,12 +890,8 @@ public:
             "AND created_at < NOW() "
             "- INTERVAL 5 MINUTE");
 
-        CharacterDatabase.Execute(
-            "UPDATE llm_chatter_messages "
-            "SET delivered = 1 "
-            "WHERE delivered = 0 "
-            "AND deliver_at < NOW() "
-            "- INTERVAL 5 MINUTE");
+        MarkUndeliveredMessagesBySelect(
+            "delivered = 0 AND deliver_at < NOW() - INTERVAL 5 MINUTE");
 
         // Re-initialize group state after relog.
         // Python cleanup_stale_groups() deletes

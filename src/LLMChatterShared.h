@@ -153,6 +153,10 @@ uint32 SelectConversationParticipantCount(
 void LogIgnoredAddonChat(
     Player const* player, uint32 type,
     std::string const& msg, char const* source);
+void MarkUndeliveredMessagesBySelect(
+    std::string const& whereClause,
+    char const* dropReason = nullptr,
+    bool setDeliveredAt = false);
 // NOTE: extraData must already be valid JSON text and SQL-safe for
 // direct insertion into a single-quoted SQL string literal.
 void QueueChatterEvent(

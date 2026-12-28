@@ -747,14 +747,9 @@ public:
                 botGuid, botGuid,
                 botGuid, botGuid);
 
-            // Mark this bot's undelivered messages
-            // as delivered so they won't fire
-            CharacterDatabase.Execute(
-                "UPDATE llm_chatter_messages "
-                "SET delivered = 1 "
-                "WHERE delivered = 0 "
-                "AND bot_guid = {}",
-                botGuid);
+            // Mark this bot's undelivered messages as delivered in ascending PK order
+            MarkUndeliveredMessagesBySelect(
+                "delivered = 0 AND bot_guid = " + std::to_string(botGuid));
 
             Player* removed =
                 ObjectAccessor::FindPlayer(guid);
