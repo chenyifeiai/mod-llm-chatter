@@ -534,62 +534,45 @@ static void DeliverSoulcoreWorldOutbox()
                 ok = true;
             }
         }
+        else if (action == "gift_gold")
+        {
+            Player* target = ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
+            if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot); ai && target && target->IsInWorld())
+            {
+                ok = ai->StartGoldGift(target, id);
+                if (ok)
+                    bot->Whisper("过来，给你一金", lang, target);
+                else if (target->GetTeamId() == bot->GetTeamId())
+                    bot->Whisper("这会儿不方便", lang, target);
+            }
+        }
         else if (action == "group_invite")
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
                 ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId()
-                && bot->IsAlive() && !bot->InBattleground() && !bot->IsInCombat())
+            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId() && bot->GetSession())
             {
-                if (!msg.empty())
-                    bot->Whisper(msg, lang, target);
-
-                if (Group* tGrp = target->GetGroup())
+                std::string reply;
+                if (target->GetGroup())
+                    reply = "你已经有队了";
+                else if (target->GetGroupInvite())
+                    reply = "你那边还有个邀请没点";
+                else if (!bot->IsAlive() || bot->InBattleground() || bot->IsInCombat())
+                    reply = "现在忙，等下再组";
+                else if (bot->GetGroup() && bot->GetGroup()->IsFull())
+                    reply = "刚满了";
+                else
                 {
-                    if (!tGrp->IsFull() && !bot->GetGroup())
-                    {
-                        tGrp->AddMember(bot);
-                        if (PlayerbotAI* bAI = GET_PLAYERBOT_AI(bot))
-                            bAI->SetMaster(target);
-                        ok = true;
-                    }
+                    WorldPacket invite(CMSG_GROUP_INVITE, target->GetName().size() + 5);
+                    invite << target->GetName() << uint32(0);
+                    bot->GetSession()->HandleGroupInviteOpcode(invite);
+                    Group* group = bot->GetGroup() ? bot->GetGroup() : bot->GetGroupInvite();
+                    ok = group && target->GetGroupInvite() == group;
+                    reply = ok ? msg : "没拉进去，等会再试";
                 }
-                else if (!target->GetGroupInvite())
-                {
-                    Group* grp = bot->GetGroup();
-                    if (!grp && bot->GetGroupInvite() && bot->GetGroupInvite()->GetLeaderGUID() == bot->GetGUID())
-                        grp = bot->GetGroupInvite();
-                    if (!grp)
-                    {
-                        grp = new Group();
-                        if (!grp->AddLeaderInvite(bot) || !grp->AddInvite(target))
-                        {
-                            delete grp;
-                            grp = nullptr;
-                        }
-                    }
-                    else if (!grp->IsFull())
-                    {
-                        if (!grp->AddInvite(target))
-                            grp = nullptr;
-                    }
-                    else
-                    {
-                        grp = nullptr;
-                    }
-
-                    if (grp)
-                    {
-                        WorldPacket data(SMSG_GROUP_INVITE, 10);
-                        data << uint8(1);
-                        data << bot->GetName();
-                        data << uint32(0);
-                        data << uint8(0);
-                        data << uint32(0);
-                        target->SendDirectMessage(&data);
-                        ok = true;
-                    }
-                }
+                if (!reply.empty())
+                    bot->Whisper(reply, lang, target);
             }
         }
         else if (action == "guild_invite")
