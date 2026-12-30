@@ -899,8 +899,6 @@ void HandleGroupPlayerBeforeSendChatMessageImpl(
     Player* player, uint32& type, uint32& lang,
     std::string& msg)
 {
-    HandleProximityPlayerSay(player, type, lang, msg);
-
     // /e and /me arrive here as CHAT_MSG_EMOTE rather than
     // through the OnPlayerTextEmote hook, which only fires
     // for the ~244 named emotes.

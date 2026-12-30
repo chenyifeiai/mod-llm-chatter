@@ -534,17 +534,25 @@ static void DeliverSoulcoreWorldOutbox()
                 ok = true;
             }
         }
-        else if (action == "gift_gold")
+        else if (action == "gift_gold" || action == "social")
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
                 ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot); ai && target && target->IsInWorld())
+            // Gold requires its own budgeted action. An inferred service can never request it.
+            if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot); ai && target && target->IsInWorld() &&
+                target->GetTeamId() == bot->GetTeamId() && (action == "gift_gold" || msg != "gold"))
             {
-                ok = ai->StartGoldGift(target, id);
-                if (ok)
-                    bot->Whisper("过来，给你一金", lang, target);
-                else if (target->GetTeamId() == bot->GetTeamId())
-                    bot->Whisper("这会儿不方便", lang, target);
+                std::string const intent = action == "gift_gold" ? "gold" : msg;
+                ok = ai->StartSocialPlan(target, id, intent);
+                if (!ok && intent != "cancel")
+                {
+                    if (intent == "quest_help")
+                        bot->Whisper("你先选中正在打的那只怪，我得在附近", lang, target);
+                    else if ((intent == "portal_org" || intent == "portal_sw") && !bot->IsInSameRaidWith(target))
+                        bot->Whisper("开门得先组队，咱俩站近点", lang, target);
+                    else
+                        bot->Whisper("这会儿帮不上了", lang, target);
+                }
             }
         }
         else if (action == "group_invite")

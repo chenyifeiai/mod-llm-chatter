@@ -68,6 +68,9 @@ bool QueueScreenshotProximity(Player* player, std::string const& token,
     std::string const& observation);
 
 void CheckProximityChatter(bool instanceMaps);
+Player* FindSocialAddressee(Player* player, std::string const& message);
+void SchedulePassingHelp(Player* player);
+
 void HandleProximityPlayerSay(
     Player* player, uint32 type, uint32 language,
     std::string const& msg);

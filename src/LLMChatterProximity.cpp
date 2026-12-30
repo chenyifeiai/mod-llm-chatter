@@ -24,6 +24,7 @@
 #include "Player.h"
 #include "Playerbots.h"
 #include "RandomPlayerbotMgr.h"
+#include "Random.h"
 #include "ScriptedCreature.h"
 #include "Util.h"
 #include "Map.h"
@@ -2827,6 +2828,72 @@ void CheckProximityChatter(bool instanceMaps)
 
         MaybeQueueProximityScene(player);
     }
+}
+
+Player* FindSocialAddressee(Player* player, std::string const& message)
+{
+    std::vector<ProximityCandidate> candidates;
+    CollectNearbyBots(player, 25.0f, candidates, true);
+    NamedCandidateMatch named = FindNamedCandidate(player, candidates, message);
+    Player* target = named.candidate && named.vocative ? named.candidate->bot : player->GetSelectedPlayer();
+    if (!target && named.candidate)
+        target = named.candidate->bot;
+    if (!target || !IsEligibleProximityBot(player, target, 25.0f, true) || !player->CanSeeOrDetect(target) ||
+        !target->CanSeeOrDetect(player) || !sRandomPlayerbotMgr.IsRandomBot(target))
+        return nullptr;
+    return target;
+}
+
+namespace
+{
+class PassingHelpEvent final : public BasicEvent
+{
+public:
+    explicit PassingHelpEvent(ObjectGuid guid) : _guid(guid) { }
+
+    bool Execute(uint64, uint32) override
+    {
+        Player* player = ObjectAccessor::FindConnectedPlayer(_guid);
+        if (!player || !player->IsInWorld() || !sLLMChatterConfig || !sLLMChatterConfig->IsEnabled())
+            return true;
+        SchedulePassingHelp(player);
+        if (!player->IsAlive() || player->IsInFlight() || player->InBattleground() || player->IsPvP() ||
+            player->GetMap()->Instanceable() || player->IsGameMaster() || IsPlayerBot(player))
+            return true;
+        bool const injured = player->GetHealthPct() < 35.0f;
+        if (!injured && (player->IsInCombat() || !roll_chance_i(20)))
+            return true;
+        std::vector<ProximityCandidate> candidates;
+        CollectNearbyBots(player, 18.0f, candidates, false);
+        for (auto const& candidate : candidates)
+        {
+            Player* bot = candidate.bot;
+            if (!bot || bot->GetGroup() || !bot->CanSeeOrDetect(player) || !player->CanSeeOrDetect(bot))
+                continue;
+            char const* intent = injured ? "heal" : nullptr;
+            if (!injured)
+            {
+                switch (bot->getClass())
+                {
+                    case CLASS_MAGE: intent = "intellect"; break;
+                    case CLASS_PRIEST: intent = "stamina"; break;
+                    case CLASS_DRUID: intent = "mark"; break;
+                    default: continue;
+                }
+            }
+            if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot); ai && ai->StartSocialPlan(player, 0, intent, true))
+                break;
+        }
+        return true;
+    }
+private:
+    ObjectGuid _guid;
+};
+}
+
+void SchedulePassingHelp(Player* player)
+{
+    player->m_Events.AddEvent(new PassingHelpEvent(player->GetGUID()), player->m_Events.CalculateTime(urand(25000, 50000)));
 }
 
 void HandleProximityPlayerSay(

@@ -11,6 +11,7 @@
 #include "LLMChatterGroupInternal.h"
 #include "LLMChatterGuildPvP.h"
 #include "LLMChatterShared.h"
+#include "LLMChatterProximity.h"
 
 #include "Battleground.h"
 #include "BattlegroundAB.h"
@@ -848,6 +849,7 @@ public:
               "LLMChatterPlayerScript",
               {PLAYERHOOK_ON_LOGIN,
                PLAYERHOOK_ON_UPDATE,
+               PLAYERHOOK_CAN_PLAYER_USE_CHAT,
                PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT,
                PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT,
                PLAYERHOOK_ON_UPDATE_ZONE,
@@ -874,6 +876,8 @@ public:
             QueueLateBotRejoin(player);
             return;
         }
+
+        SchedulePassingHelp(player);
 
         // Defensive crash-recovery cleanup: if the
         // server crashed, CleanupGroupSession never
@@ -1277,8 +1281,20 @@ public:
         return true;
     }
 
+    bool OnPlayerCanUseChat(Player* player, uint32 type, uint32 language, std::string& msg) override
+    {
+        if (type != CHAT_MSG_SAY || language == LANG_ADDON || !player || IsPlayerBot(player) || msg.empty() ||
+            !sLLMChatterConfig || !sLLMChatterConfig->IsEnabled() || sLLMChatterConfig->IsPlayerChatPrefixIgnored(msg))
+            return true;
+        // Only one listener owns a directed /say. Leave ordinary scenes to proximity chatter.
+        if (Player* receiver = FindSocialAddressee(player, msg))
+            return OnPlayerCanUseChat(player, type, language, msg, receiver);
+        HandleProximityPlayerSay(player, type, language, msg);
+        return true;
+    }
+
     bool OnPlayerCanUseChat(
-        Player* player, uint32 /*type*/,
+        Player* player, uint32 type,
         uint32 language, std::string& msg,
         Player* receiver) override
     {
@@ -1304,7 +1320,8 @@ public:
             "(kind, player_guid, player_name, team, player_level, zone_id, map_id, "
             "target_bot_guid, target_bot_name, bot_in_combat, bot_in_instance, bot_in_group, "
             "bot_level, bot_zone_id, message) "
-            "VALUES ('whisper', {}, '{}', {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, '{}')",
+            "VALUES ('{}', {}, '{}', {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, '{}')",
+            type == CHAT_MSG_SAY ? "nearby" : "whisper",
             player->GetGUID().GetCounter(),
             escPName,
             static_cast<uint32>(player->GetTeamId()),
