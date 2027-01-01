@@ -43,6 +43,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -1005,7 +1006,9 @@ public:
             || !sLLMChatterConfig->IsEnabled())
             return true;
 
-        // Soulcore: capture real-player World channel & General LFG/Q&A into llm_world_inbox
+        // Soulcore: capture real-player World & General messages into llm_world_inbox
+        // General channel drops the old 17-word C++ choke filter (Batch 3): any real-human message >= 3 UTF-8 bytes
+        // passes with a lightweight 4s per-player rate limit so the async LLM intent engine parses natural LFG phrases.
         if (player && !IsPlayerBot(player) && channel && language != LANG_ADDON && !msg.empty())
         {
             std::string const& chName = channel->GetName();
@@ -1014,19 +1017,25 @@ public:
             if (isWorldCh || isGeneralCh)
             {
                 bool shouldCapture = isWorldCh;
-                if (!shouldCapture && isGeneralCh)
+                if (!shouldCapture && isGeneralCh && msg.size() >= 3)
                 {
-                    static char const* const kKeywords[] = {
-                        "?", "？", "在哪", "怎么", "任务", "哪儿", "谁知道",
-                        "来T", "来t", "来奶", "来治疗", "求组", "组队", "一起", "带", "缺", "差"
-                    };
-                    for (char const* kw : kKeywords)
+                    static std::mutex s_generalInboxMutex;
+                    static std::unordered_map<uint32, time_t> s_generalInboxLastAt;
+                    static time_t s_generalInboxLastPrune = 0;
+                    uint32 const pGuidLow = player->GetGUID().GetCounter();
+                    time_t const nowSec = time(nullptr);
+                    std::lock_guard<std::mutex> lock(s_generalInboxMutex);
+                    auto it = s_generalInboxLastAt.find(pGuidLow);
+                    if (it == s_generalInboxLastAt.end() || (nowSec - it->second) >= 4)
                     {
-                        if (msg.find(kw) != std::string::npos)
+                        s_generalInboxLastAt[pGuidLow] = nowSec;
+                        if (s_generalInboxLastAt.size() > 2048 && (nowSec - s_generalInboxLastPrune) >= 30)
                         {
-                            shouldCapture = true;
-                            break;
+                            s_generalInboxLastPrune = nowSec;
+                            for (auto pit = s_generalInboxLastAt.begin(); pit != s_generalInboxLastAt.end();)
+                                pit = (nowSec - pit->second > 300) ? s_generalInboxLastAt.erase(pit) : std::next(pit);
                         }
+                        shouldCapture = true;
                     }
                 }
                 if (shouldCapture)
