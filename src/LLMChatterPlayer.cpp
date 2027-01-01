@@ -35,13 +35,65 @@
 #include "WorldSessionMgr.h"
 
 #include <algorithm>
+#include <cctype>
 #include <ctime>
 #include <map>
 #include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
+
+namespace
+{
+bool IsNativeBotControlCommand(std::string const& message)
+{
+    if (sLLMChatterConfig && sLLMChatterConfig->IsPlayerChatPrefixIgnored(message))
+        return true;
+
+    std::size_t start = message.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos)
+        return true;
+    std::size_t end = message.find_last_not_of(" \t\r\n");
+    std::string trimmed = message.substr(start, end - start + 1);
+    if (trimmed.empty())
+        return true;
+
+    // Never classify messages containing non-ASCII characters (e.g. Chinese) as raw Playerbot commands.
+    for (unsigned char ch : trimmed)
+    {
+        if (ch >= 0x80)
+            return false;
+    }
+
+    if (trimmed[0] == '.' || trimmed[0] == '!' || trimmed[0] == '/' || trimmed[0] == '@' || trimmed[0] == '?')
+        return true;
+
+    std::size_t sep = trimmed.find_first_of(" \t");
+    std::string token = trimmed.substr(0, sep);
+    for (char& c : token)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    // Bare single-word Playerbot control commands (e.g. "follow", "stay") are filtered,
+    // while multi-word natural English sentences (e.g. "follow me please", "help me") pass through.
+    if (sep == std::string::npos)
+    {
+        static std::unordered_set<std::string> const kBareBotCommands = {
+            "follow", "stay", "attack", "flee", "reset", "co", "nc", "dead", "react", "ll",
+            "d", "rtsc", "stats", "quests", "release", "revive", "leave", "grind", "rpg",
+            "los", "who", "home", "taxi"
+        };
+        return kBareBotCommands.find(token) != kBareBotCommands.end();
+    }
+
+    // Multi-token Playerbot strategy/directive syntax (never ordinary English sentences).
+    static std::unordered_set<std::string> const kStrategyCmdPrefixes = {
+        "co", "nc", "co+", "co-", "nc+", "nc-", "react", "ll", "rtsc", "do", "set"
+    };
+    return kStrategyCmdPrefixes.find(token) != kStrategyCmdPrefixes.end();
+}
+}  // namespace
 
 void EnsureBotInGeneralChannel(
     Player* bot)
@@ -854,7 +906,8 @@ public:
                PLAYERHOOK_CAN_PLAYER_USE_CHANNEL_CHAT,
                PLAYERHOOK_ON_UPDATE_ZONE,
                PLAYERHOOK_ON_UPDATE_AREA,
-               PLAYERHOOK_ON_PVP_KILL}) {}
+               PLAYERHOOK_ON_PVP_KILL,
+               PLAYERHOOK_ON_DUEL_END}) {}
 
     void OnPlayerLogin(Player* player) override
     {
@@ -1281,36 +1334,30 @@ public:
         return true;
     }
 
-    bool OnPlayerCanUseChat(Player* player, uint32 type, uint32 language, std::string& msg) override
-    {
-        if (type != CHAT_MSG_SAY || language == LANG_ADDON || !player || IsPlayerBot(player) || msg.empty() ||
-            !sLLMChatterConfig || !sLLMChatterConfig->IsEnabled() || sLLMChatterConfig->IsPlayerChatPrefixIgnored(msg))
-            return true;
-        // Only one listener owns a directed /say. Leave ordinary scenes to proximity chatter.
-        if (Player* receiver = FindSocialAddressee(player, msg))
-            return OnPlayerCanUseChat(player, type, language, msg, receiver);
-        HandleProximityPlayerSay(player, type, language, msg);
-        return true;
-    }
-
-    bool OnPlayerCanUseChat(
+    bool CaptureSocialInbox(
         Player* player, uint32 type,
-        uint32 language, std::string& msg,
-        Player* receiver) override
+        uint32 language, std::string const& msg,
+        Player* receiver, char const* addressMode)
     {
         if (!sLLMChatterConfig || !sLLMChatterConfig->IsEnabled())
             return true;
         if (!player || !receiver || IsPlayerBot(player) || !IsPlayerBot(receiver))
             return true;
-        if (language == LANG_ADDON || msg.empty())
+        if (language == LANG_ADDON || msg.empty() || IsNativeBotControlCommand(msg))
             return true;
 
         std::string escPName = player->GetName();
         CharacterDatabase.EscapeString(escPName);
         std::string escBName = receiver->GetName();
         CharacterDatabase.EscapeString(escBName);
-        std::string escMsg = msg;
+        std::string escMsg = NormalizeChatTextForDb(msg, 500);
         CharacterDatabase.EscapeString(escMsg);
+
+        std::string contextJson = "{}";
+        if (PlayerbotAI* ai = GET_PLAYERBOT_AI(receiver))
+            contextJson = ai->BuildSocialContextJson(player, addressMode ? addressMode : "whisper");
+        std::string escCtx = SanitizeUtf8(contextJson);
+        CharacterDatabase.EscapeString(escCtx);
 
         Map* bMap = receiver->GetMap();
         bool bInInst = bMap && bMap->Instanceable();
@@ -1319,8 +1366,8 @@ public:
             "INSERT INTO llm_world_inbox "
             "(kind, player_guid, player_name, team, player_level, zone_id, map_id, "
             "target_bot_guid, target_bot_name, bot_in_combat, bot_in_instance, bot_in_group, "
-            "bot_level, bot_zone_id, message) "
-            "VALUES ('{}', {}, '{}', {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, '{}')",
+            "bot_level, bot_zone_id, message, context_json) "
+            "VALUES ('{}', {}, '{}', {}, {}, {}, {}, {}, '{}', {}, {}, {}, {}, {}, '{}', '{}')",
             type == CHAT_MSG_SAY ? "nearby" : "whisper",
             player->GetGUID().GetCounter(),
             escPName,
@@ -1335,8 +1382,44 @@ public:
             receiver->GetGroup() ? 1 : 0,
             static_cast<uint32>(receiver->GetLevel()),
             receiver->GetZoneId(),
-            escMsg);
+            escMsg,
+            escCtx);
         return true;
+    }
+
+    bool OnPlayerCanUseChat(Player* player, uint32 type, uint32 language, std::string& msg) override
+    {
+        if (type != CHAT_MSG_SAY || language == LANG_ADDON || !player || IsPlayerBot(player) || msg.empty() ||
+            !sLLMChatterConfig || !sLLMChatterConfig->IsEnabled() || IsNativeBotControlCommand(msg))
+            return true;
+        // Only one listener owns a directed or sole close-range /say. Leave crowded scenes to proximity chatter.
+        SocialAddresseeMatch match = FindSocialAddresseeDetailed(player, msg);
+        if (match.bot)
+            return CaptureSocialInbox(player, type, language, msg, match.bot, match.addressMode);
+        HandleProximityPlayerSay(player, type, language, msg);
+        return true;
+    }
+
+    bool OnPlayerCanUseChat(
+        Player* player, uint32 type,
+        uint32 language, std::string& msg,
+        Player* receiver) override
+    {
+        return CaptureSocialInbox(player, type, language, msg, receiver, "whisper");
+    }
+
+    void OnPlayerDuelEnd(Player* winner, Player* loser, DuelCompleteType type) override
+    {
+        if (!sLLMChatterConfig || !sLLMChatterConfig->IsEnabled() || !winner || !loser)
+            return;
+        bool const winnerIsBot = IsPlayerBot(winner);
+        bool const loserIsBot = IsPlayerBot(loser);
+        if (winnerIsBot == loserIsBot)
+            return;
+        Player* bot = winnerIsBot ? winner : loser;
+        Player* human = winnerIsBot ? loser : winner;
+        if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot))
+            ai->NotifySocialDuelEnd(human, winnerIsBot, type == DUEL_FLED);
     }
 
     void OnPlayerUpdate(

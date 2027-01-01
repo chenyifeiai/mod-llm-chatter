@@ -2830,18 +2830,69 @@ void CheckProximityChatter(bool instanceMaps)
     }
 }
 
-Player* FindSocialAddressee(Player* player, std::string const& message)
+SocialAddresseeMatch FindSocialAddresseeDetailed(Player* player, std::string const& message)
 {
+    SocialAddresseeMatch result;
+    if (!player || !player->IsInWorld())
+        return result;
+
     std::vector<ProximityCandidate> candidates;
     CollectNearbyBots(player, 25.0f, candidates, true);
     NamedCandidateMatch named = FindNamedCandidate(player, candidates, message);
-    Player* target = named.candidate && named.vocative ? named.candidate->bot : player->GetSelectedPlayer();
-    if (!target && named.candidate)
+
+    Player* target = nullptr;
+    char const* mode = "none";
+    if (named.candidate && named.vocative)
+    {
         target = named.candidate->bot;
-    if (!target || !IsEligibleProximityBot(player, target, 25.0f, true) || !player->CanSeeOrDetect(target) ||
-        !target->CanSeeOrDetect(player) || !sRandomPlayerbotMgr.IsRandomBot(target))
-        return nullptr;
-    return target;
+        mode = "named";
+    }
+    else if (Player* selected = player->GetSelectedPlayer())
+    {
+        target = selected;
+        mode = "selected";
+    }
+    else if (named.candidate)
+    {
+        target = named.candidate->bot;
+        mode = "named";
+    }
+
+    if (target && IsEligibleProximityBot(player, target, 25.0f, true) && player->CanSeeOrDetect(target) &&
+        target->CanSeeOrDetect(player) && sRandomPlayerbotMgr.IsRandomBot(target))
+    {
+        result.bot = target;
+        result.addressMode = mode;
+        return result;
+    }
+
+    // Implicit close-range fallback: route only when exactly one friendly random bot is in front within 8 yd.
+    Player* soleClose = nullptr;
+    uint32 closeCount = 0;
+    for (auto const& c : candidates)
+    {
+        Player* candBot = c.bot;
+        if (!candBot || !sRandomPlayerbotMgr.IsRandomBot(candBot))
+            continue;
+        if (!player->IsWithinDistInMap(candBot, 8.0f) || !player->isInFront(candBot, float(M_PI) * 0.75f))
+            continue;
+        if (!player->CanSeeOrDetect(candBot) || !candBot->CanSeeOrDetect(player))
+            continue;
+        soleClose = candBot;
+        if (++closeCount > 1)
+            return {};
+    }
+    if (closeCount == 1 && soleClose)
+    {
+        result.bot = soleClose;
+        result.addressMode = "implicit_close";
+    }
+    return result;
+}
+
+Player* FindSocialAddressee(Player* player, std::string const& message)
+{
+    return FindSocialAddresseeDetailed(player, message).bot;
 }
 
 namespace

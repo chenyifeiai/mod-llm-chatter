@@ -67,7 +67,14 @@ bool CanQueueScreenshotProximity(Player* player);
 bool QueueScreenshotProximity(Player* player, std::string const& token,
     std::string const& observation);
 
+struct SocialAddresseeMatch
+{
+    Player* bot = nullptr;
+    char const* addressMode = "none";
+};
+
 void CheckProximityChatter(bool instanceMaps);
+SocialAddresseeMatch FindSocialAddresseeDetailed(Player* player, std::string const& message);
 Player* FindSocialAddressee(Player* player, std::string const& message);
 void SchedulePassingHelp(Player* player);
 

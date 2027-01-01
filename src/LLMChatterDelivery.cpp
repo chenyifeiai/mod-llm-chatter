@@ -30,6 +30,7 @@
 #include "Group.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
+#include "Opcodes.h"
 #include "Player.h"
 #include "Playerbots.h"
 #include "Random.h"
@@ -445,6 +446,59 @@ void FinalizeDroppedMessage(
 
 namespace
 {
+static void RecordWorldActionResult(
+    uint32 outboxId, uint32 botGuidLow, uint32 playerGuidLow,
+    std::string const& actionType, char const* status, char const* reasonCode,
+    std::string const& detailJson, std::string const& followupPolicy)
+{
+    if (!outboxId || actionType.empty() || !status || !reasonCode)
+        return;
+    std::string safeAction = actionType.substr(0, 32);
+    CharacterDatabase.EscapeString(safeAction);
+    std::string safeStatus = std::string(status).substr(0, 16);
+    CharacterDatabase.EscapeString(safeStatus);
+    std::string safeReason = std::string(reasonCode).substr(0, 48);
+    CharacterDatabase.EscapeString(safeReason);
+    std::string safeDetail = detailJson.empty() ? "{}" : detailJson.substr(0, 1024);
+    CharacterDatabase.EscapeString(safeDetail);
+    std::string safePolicy = followupPolicy.empty() ? "failure_or_major" : followupPolicy.substr(0, 24);
+    CharacterDatabase.EscapeString(safePolicy);
+
+    CharacterDatabase.Execute(
+        "INSERT IGNORE INTO llm_world_action_results "
+        "(outbox_id, bot_guid, player_guid, action_type, status, reason_code, detail_json, followup_policy) "
+        "VALUES ({}, {}, {}, '{}', '{}', '{}', '{}', '{}')",
+        outboxId, botGuidLow, playerGuidLow, safeAction, safeStatus, safeReason, safeDetail, safePolicy);
+}
+
+static bool IsSocialExecutorAction(std::string const& action)
+{
+    return action == "trade_gold" || action == "trade_item" || action == "cast_buff" || action == "heal" ||
+           action == "resurrect" || action == "conjure_and_trade" || action == "open_portal" ||
+           action == "summon_player" || action == "assist_combat" || action == "come_here" ||
+           action == "follow" || action == "lead_to" || action == "duel_request" || action == "duel_respond" ||
+           action == "stop" || action == "cancel_plan" || action == "gift_gold" || action == "social";
+}
+
+static void EmitAiSpeechAndEmote(
+    Player* bot, Player* target, Language lang,
+    std::string const& replyChannel, std::string const& speech, std::string const& emoteText)
+{
+    if (!bot || !bot->IsInWorld())
+        return;
+    if (!emoteText.empty())
+        bot->Unit::TextEmote(BuildEmoteLine(emoteText));
+    if (speech.empty() || replyChannel == "none")
+        return;
+    if (replyChannel == "say")
+    {
+        bot->Say(speech, lang);
+        return;
+    }
+    if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId())
+        bot->Whisper(speech, lang, target);
+}
+
 static void DeliverSoulcoreWorldOutbox()
 {
     static time_t s_lastRun = 0;
@@ -460,10 +514,10 @@ static void DeliverSoulcoreWorldOutbox()
         "AND deliver_at < DATE_SUB(NOW(), INTERVAL 90 SECOND)");
 
     QueryResult rows = CharacterDatabase.Query(
-        "SELECT id, action_type, bot_guid, target_guid, message "
+        "SELECT id, action_type, reply_channel, bot_guid, target_guid, message, emote_text, action_args, followup_policy "
         "FROM llm_world_outbox "
         "WHERE status = 'pending' AND deliver_at <= NOW() "
-        "ORDER BY priority ASC, id ASC LIMIT 4");
+        "ORDER BY priority ASC, id ASC LIMIT 6");
     if (!rows)
         return;
 
@@ -472,14 +526,20 @@ static void DeliverSoulcoreWorldOutbox()
         Field* f = rows->Fetch();
         uint32 id = f[0].Get<uint32>();
         std::string action = f[1].Get<std::string>();
-        uint32 botGuidLow = f[2].Get<uint32>();
-        uint32 targetGuidLow = f[3].Get<uint32>();
-        std::string msg = f[4].Get<std::string>();
+        std::string replyChannel = f[2].IsNull() ? "whisper" : f[2].Get<std::string>();
+        uint32 botGuidLow = f[3].Get<uint32>();
+        uint32 targetGuidLow = f[4].Get<uint32>();
+        std::string msg = f[5].IsNull() ? "" : f[5].Get<std::string>();
+        std::string emoteText = f[6].IsNull() ? "" : f[6].Get<std::string>();
+        std::string actionArgs = f[7].IsNull() ? "{}" : f[7].Get<std::string>();
+        std::string followupPolicy = f[8].IsNull() ? "failure_or_major" : f[8].Get<std::string>();
 
         Player* bot = ObjectAccessor::FindConnectedPlayer(
             ObjectGuid::Create<HighGuid::Player>(botGuidLow));
         if (!bot || !bot->IsInWorld() || !IsPlayerBot(bot))
         {
+            if (IsSocialExecutorAction(action) || action == "group_invite" || action == "guild_invite")
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "bot_offline", "{}", followupPolicy);
             CharacterDatabase.DirectExecute(
                 "UPDATE llm_world_outbox SET status='skipped', processed_at=NOW() WHERE id={}", id);
             continue;
@@ -524,76 +584,123 @@ static void DeliverSoulcoreWorldOutbox()
                 }
             }
         }
-        else if (action == "whisper")
+        else if (action == "whisper" || action == "say" || action == "none")
         {
-            Player* target = ObjectAccessor::FindConnectedPlayer(
-                ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId() && !msg.empty())
+            Player* target = targetGuidLow ? ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow)) : nullptr;
+            std::string effectiveChannel = replyChannel;
+            if (action == "say")
+                effectiveChannel = "say";
+            else if (action == "whisper" && effectiveChannel.empty())
+                effectiveChannel = "whisper";
+            if (!msg.empty() || !emoteText.empty())
             {
-                bot->Whisper(msg, lang, target);
+                EmitAiSpeechAndEmote(bot, target, lang, effectiveChannel, msg, emoteText);
+                ok = true;
+            }
+            else if (effectiveChannel == "none")
+            {
                 ok = true;
             }
         }
-        else if (action == "gift_gold" || action == "social")
+        else if (IsSocialExecutorAction(action))
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
                 ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            // Gold requires its own budgeted action. An inferred service can never request it.
-            if (PlayerbotAI* ai = GET_PLAYERBOT_AI(bot); ai && target && target->IsInWorld() &&
-                target->GetTeamId() == bot->GetTeamId() && (action == "gift_gold" || msg != "gold"))
+            PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
+            if (!ai || !target || !target->IsInWorld() || target->GetTeamId() != bot->GetTeamId())
             {
-                std::string const intent = action == "gift_gold" ? "gold" : msg;
-                ok = ai->StartSocialPlan(target, id, intent);
-                if (!ok && intent != "cancel")
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "target_unavailable", "{}", followupPolicy);
+            }
+            else if (action == "gift_gold" || action == "social")
+            {
+                // Backward-compatible legacy rows: never allow 'social' to smuggle 'gold'.
+                if (action == "social" && msg == "gold")
                 {
-                    if (intent == "quest_help")
-                        bot->Whisper("你先选中正在打的那只怪，我得在附近", lang, target);
-                    else if ((intent == "portal_org" || intent == "portal_sw") && !bot->IsInSameRaidWith(target))
-                        bot->Whisper("开门得先组队，咱俩站近点", lang, target);
-                    else
-                        bot->Whisper("这会儿帮不上了", lang, target);
+                    RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "gold_disallowed_via_social", "{}", followupPolicy);
                 }
+                else
+                {
+                    std::string const legacyIntent = action == "gift_gold" ? "gold" : msg;
+                    ok = ai->StartSocialPlan(target, id, legacyIntent);
+                }
+            }
+            else
+            {
+                PlayerbotAI::SocialActionRequest req;
+                req.outboxId = id;
+                req.action = action;
+                req.argsJson = actionArgs;
+                req.followupPolicy = followupPolicy;
+                req.voluntary = false;
+                ok = ai->StartSocialAction(target, req);
+                if (ok)
+                    EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
             }
         }
         else if (action == "group_invite")
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
                 ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId() && bot->GetSession())
+            char const* failCode = nullptr;
+            if (!target || !target->IsInWorld() || target->GetTeamId() != bot->GetTeamId() || !bot->GetSession())
+                failCode = "target_unavailable";
+            else if (target->GetGroup())
+                failCode = "target_in_group";
+            else if (target->GetGroupInvite())
+                failCode = "invite_pending";
+            else if (!bot->IsAlive() || bot->InBattleground() || bot->IsInCombat())
+                failCode = "bot_busy";
+            else if (bot->GetGroup() && bot->GetGroup()->IsFull())
+                failCode = "group_full";
+            else
             {
-                std::string reply;
-                if (target->GetGroup())
-                    reply = "你已经有队了";
-                else if (target->GetGroupInvite())
-                    reply = "你那边还有个邀请没点";
-                else if (!bot->IsAlive() || bot->InBattleground() || bot->IsInCombat())
-                    reply = "现在忙，等下再组";
-                else if (bot->GetGroup() && bot->GetGroup()->IsFull())
-                    reply = "刚满了";
-                else
-                {
-                    WorldPacket invite(CMSG_GROUP_INVITE, target->GetName().size() + 5);
-                    invite << target->GetName() << uint32(0);
-                    bot->GetSession()->HandleGroupInviteOpcode(invite);
-                    Group* group = bot->GetGroup() ? bot->GetGroup() : bot->GetGroupInvite();
-                    ok = group && target->GetGroupInvite() == group;
-                    reply = ok ? msg : "没拉进去，等会再试";
-                }
-                if (!reply.empty())
-                    bot->Whisper(reply, lang, target);
+                WorldPacket invite(CMSG_GROUP_INVITE, target->GetName().size() + 5);
+                invite << target->GetName() << uint32(0);
+                bot->GetSession()->HandleGroupInviteOpcode(invite);
+                Group* group = bot->GetGroup() ? bot->GetGroup() : bot->GetGroupInvite();
+                ok = group && target->GetGroupInvite() == group;
+                if (!ok)
+                    failCode = "invite_failed";
+            }
+            if (ok)
+            {
+                EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "succeeded", "invited", "{}", followupPolicy);
+            }
+            else
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", failCode ? failCode : "invite_failed", "{}", followupPolicy);
             }
         }
         else if (action == "guild_invite")
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
                 ObjectGuid::Create<HighGuid::Player>(targetGuidLow));
-            if (target && target->IsInWorld() && target->GetTeamId() == bot->GetTeamId()
-                && !target->GetGuildId() && bot->GetGuild())
+            char const* failCode = nullptr;
+            if (!target || !target->IsInWorld() || target->GetTeamId() != bot->GetTeamId() || !bot->GetSession())
+                failCode = "target_unavailable";
+            else if (target->GetGuildId())
+                failCode = "target_in_guild";
+            else if (target->GetGuildIdInvited())
+                failCode = "invite_pending";
+            else if (!bot->GetGuild())
+                failCode = "bot_no_guild";
+            else
             {
-                if (!msg.empty())
-                    bot->Whisper(msg, lang, target);
                 bot->GetGuild()->HandleInviteMember(bot->GetSession(), target->GetName());
-                ok = true;
+                ok = target->GetGuildIdInvited() == bot->GetGuildId();
+                if (!ok)
+                    failCode = "guild_invite_failed";
+            }
+            if (ok)
+            {
+                EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "succeeded", "guild_invited", "{}", followupPolicy);
+            }
+            else
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", failCode ? failCode : "guild_invite_failed", "{}", followupPolicy);
             }
         }
 
