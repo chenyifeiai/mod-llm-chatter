@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <ctime>
 #include <map>
 #include <mutex>
@@ -1355,7 +1356,11 @@ public:
 
         std::string contextJson = "{}";
         if (PlayerbotAI* ai = GET_PLAYERBOT_AI(receiver))
+        {
             contextJson = ai->BuildSocialContextJson(player, addressMode ? addressMode : "whisper");
+            if (addressMode && std::strcmp(addressMode, "implicit_close") != 0)
+                ai->NotifySocialListenTurn(player);
+        }
         std::string escCtx = SanitizeUtf8(contextJson);
         CharacterDatabase.EscapeString(escCtx);
 
