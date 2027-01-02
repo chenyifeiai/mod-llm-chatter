@@ -339,6 +339,8 @@ public:
 
         LoadNamedBossCache();
 
+        ResetLLMDeliveryAsyncState();
+
         _lastTriggerTime = 0;
         _lastDeliveryTime = 0;
         _lastLetterDeliveryTime = 0;
@@ -358,6 +360,7 @@ public:
 
     void OnUpdate(uint32 /*diff*/) override
     {
+        ProcessLLMDeliveryAsyncCallbacks();
         UpdatePendingGuildLoginGreetings();
         UpdateScreenshotProximity();
 

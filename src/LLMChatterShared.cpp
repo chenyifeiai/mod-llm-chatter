@@ -2759,6 +2759,10 @@ void UpdateGroupBotTravelState(Player* player, uint32 groupId)
     if (!group && !groupId)
         return;
 
+    // llm_group_bot_traits only tracks bot companions in real-human groups.
+    if (!IsGroupedWithRealPlayer(player))
+        return;
+
     uint32 resolvedGroupId =
         groupId ? groupId : group->GetGUID().GetCounter();
     if (!resolvedGroupId)

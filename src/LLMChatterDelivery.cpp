@@ -30,10 +30,15 @@
 #include "Group.h"
 #include "Map.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Player.h"
 #include "Playerbots.h"
+#include "QueryCallback.h"
+#include "QuestDef.h"
+#include "QuestPackets.h"
 #include "Random.h"
+#include "StringFormat.h"
 #include "World.h"
 #include "WorldSession.h"
 
@@ -42,6 +47,7 @@
 #include <ctime>
 #include <limits>
 #include <map>
+#include <unordered_map>
 
 namespace
 {
@@ -262,7 +268,7 @@ static bool IsPartyChainEvent(std::string const& eventType)
 static void CancelHeldPartyFollowUps(
     uint32 eventId, uint32 sequence, char const* reason)
 {
-    CharacterDatabase.DirectExecute(
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_messages "
         "SET delivered = 1, delivered_at = NOW(), "
         "drop_reason = '{}' "
@@ -278,7 +284,7 @@ static void CancelHeldPartyFollowUps(
 static void SettlePartyChainAfterSend(
     uint32 eventId, uint32 sequence, bool heard)
 {
-    CharacterDatabase.DirectExecute(
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_events "
         "SET extra_data = JSON_SET(extra_data, '$.{}{}', {}) "
         "WHERE id = {} AND JSON_TYPE(extra_data) = 'OBJECT'",
@@ -295,7 +301,7 @@ static void ReleaseOrCancelPartyChain(
             eventId, sequence, "antecedent_not_heard");
         return;
     }
-    CharacterDatabase.DirectExecute(
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_messages "
         "SET deliver_at = DATE_ADD(NOW(), INTERVAL {} SECOND) "
         "WHERE event_id = {} AND sequence = {} "
@@ -351,6 +357,42 @@ static bool ReachesWholeRowGroup(
         channel == "party" && sendGroup && sendGroup->isRaidGroup());
 }
 
+static QueryCallbackProcessor _worldOutboxQueries;
+static bool _worldOutboxQueryPending = false;
+static time_t _lastOutboxExpireSweep = 0;
+static std::unordered_map<uint32, time_t> _handledWorldOutboxIds;
+static time_t _lastOutboxIdPrune = 0;
+
+static QueryCallbackProcessor _chatterDeliveryQueries;
+static bool _chatterDeliveryQueryPending = false;
+static std::unordered_map<uint32, time_t> _claimedChatterMsgIds;
+static std::unordered_map<uint32, time_t> _retryBlockedMsgIds;
+static std::unordered_map<uint32, uint8> _retryCountByMsgId;
+static time_t _lastChatterIdPrune = 0;
+
+static QueryCallbackProcessor _expiredSweepQueries;
+static bool _expiredSweepPending = false;
+static time_t _lastExpiredDeliverySweep = 0;
+
+static QueryCallbackProcessor _dropCleanupQueries;
+
+static void PruneTimestampMap(
+    std::unordered_map<uint32, time_t>& tbl,
+    time_t now,
+    time_t& lastPrune)
+{
+    if (tbl.empty() || (now - lastPrune < 60 && tbl.size() < 512))
+        return;
+    lastPrune = now;
+    for (auto it = tbl.begin(); it != tbl.end();)
+    {
+        if (it->second <= now)
+            it = tbl.erase(it);
+        else
+            ++it;
+    }
+}
+
 void FinalizeDroppedMessage(
     uint32 messageId,
     uint32 eventId,
@@ -358,7 +400,7 @@ void FinalizeDroppedMessage(
     std::string const& eventType,
     char const* reason)
 {
-    CharacterDatabase.DirectExecute(
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_messages "
         "SET delivered = 1, delivered_at = NOW(), "
         "drop_reason = '{}' WHERE id = {}",
@@ -389,7 +431,7 @@ void FinalizeDroppedMessage(
     // turn, transport line) is then dropped at delivery
     // (RowFollowsGroupDrop). The lowest dropped sequence is kept.
     if (groupDrop)
-        CharacterDatabase.DirectExecute(
+        CharacterDatabase.Execute(
             "UPDATE llm_chatter_events "
             "SET extra_data = JSON_SET(extra_data, '$.{}', "
             "LEAST(COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT("
@@ -405,34 +447,43 @@ void FinalizeDroppedMessage(
         eventType, messageId, eventId,
         reason ? reason : "delivery_failed");
 
-    // The rest of the scene is cancelled, so its speakers owe no reply.
-    if (QueryResult held = CharacterDatabase.Query(
+    // Release reply holds and cancel remaining lines asynchronously so
+    // dropped-scene cleanup never blocks the world main loop.
+    std::string const cancelReason = groupDrop
+        ? "cancelled_after_group_drop"
+        : "cancelled_after_directed_drop";
+    _dropCleanupQueries.AddCallback(
+        CharacterDatabase.AsyncQuery(Acore::StringFormat(
             "SELECT m.bot_guid, e.extra_data "
             "FROM llm_chatter_messages m "
             "JOIN llm_chatter_events e ON e.id = m.event_id "
             "WHERE m.event_id = {} AND m.sequence > {} "
             "AND m.delivered = 0 AND m.bot_guid > 0",
             eventId, sequence))
-    {
-        do
+        .WithCallback([eventId, sequence, cancelReason](QueryResult held)
         {
-            Field* row = held->Fetch();
-            ReleaseBotReplyHold(row[0].Get<uint32>(),
-                row[1].IsNull() ? 0 : ExtractJsonUInt(
-                    row[1].Get<std::string>(),
-                    LLM_CHATTER_REPLY_HOLD_KEY));
-        } while (held->NextRow());
-    }
+            if (sWorld->IsStopped())
+                return;
+            if (held)
+            {
+                do
+                {
+                    Field* row = held->Fetch();
+                    ReleaseBotReplyHold(row[0].Get<uint32>(),
+                        row[1].IsNull() ? 0 : ExtractJsonUInt(
+                            row[1].Get<std::string>(),
+                            LLM_CHATTER_REPLY_HOLD_KEY));
+                } while (held->NextRow());
+            }
 
-    CharacterDatabase.DirectExecute(
-        "UPDATE llm_chatter_messages "
-        "SET delivered = 1, delivered_at = NOW(), "
-        "drop_reason = '{}' "
-        "WHERE event_id = {} AND sequence > {} "
-        "AND delivered = 0",
-        groupDrop ? "cancelled_after_group_drop"
-                  : "cancelled_after_directed_drop",
-        eventId, sequence);
+            CharacterDatabase.Execute(
+                "UPDATE llm_chatter_messages "
+                "SET delivered = 1, delivered_at = NOW(), "
+                "drop_reason = '{}' "
+                "WHERE event_id = {} AND sequence > {} "
+                "AND delivered = 0",
+                cancelReason, eventId, sequence);
+        }));
 
     ScheduleSceneFacingResets(
         eventId,
@@ -499,32 +550,25 @@ static void EmitAiSpeechAndEmote(
         bot->Whisper(speech, lang, target);
 }
 
-static void DeliverSoulcoreWorldOutbox()
+static void ProcessSoulcoreWorldOutboxRows(QueryResult rows)
 {
-    static time_t s_lastRun = 0;
-    time_t now = time(nullptr);
-    if (now == s_lastRun)
+    if (!rows || sWorld->IsStopped())
         return;
-    s_lastRun = now;
 
-    CharacterDatabase.DirectExecute(
-        "UPDATE llm_world_outbox "
-        "SET status = 'expired', processed_at = NOW() "
-        "WHERE status = 'pending' "
-        "AND deliver_at < DATE_SUB(NOW(), INTERVAL 90 SECOND)");
-
-    QueryResult rows = CharacterDatabase.Query(
-        "SELECT id, action_type, reply_channel, bot_guid, target_guid, message, emote_text, action_args, followup_policy "
-        "FROM llm_world_outbox "
-        "WHERE status = 'pending' AND deliver_at <= NOW() "
-        "ORDER BY priority ASC, id ASC LIMIT 6");
-    if (!rows)
-        return;
+    time_t const now = time(nullptr);
+    PruneTimestampMap(_handledWorldOutboxIds, now, _lastOutboxIdPrune);
 
     do
     {
         Field* f = rows->Fetch();
         uint32 id = f[0].Get<uint32>();
+        if (auto it = _handledWorldOutboxIds.find(id);
+            it != _handledWorldOutboxIds.end() && it->second > now)
+        {
+            continue;
+        }
+        _handledWorldOutboxIds[id] = now + 120;
+
         std::string action = f[1].Get<std::string>();
         std::string replyChannel = f[2].IsNull() ? "whisper" : f[2].Get<std::string>();
         uint32 botGuidLow = f[3].Get<uint32>();
@@ -538,9 +582,10 @@ static void DeliverSoulcoreWorldOutbox()
             ObjectGuid::Create<HighGuid::Player>(botGuidLow));
         if (!bot || !bot->IsInWorld() || !IsPlayerBot(bot))
         {
-            if (IsSocialExecutorAction(action) || action == "group_invite" || action == "guild_invite")
+            if (IsSocialExecutorAction(action) || action == "group_invite" || action == "guild_invite"
+                || action == "loot_roll_pass" || action == "share_quest" || action == "set_busy_lease")
                 RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "bot_offline", "{}", followupPolicy);
-            CharacterDatabase.DirectExecute(
+            CharacterDatabase.Execute(
                 "UPDATE llm_world_outbox SET status='skipped', processed_at=NOW() WHERE id={}", id);
             continue;
         }
@@ -638,6 +683,107 @@ static void DeliverSoulcoreWorldOutbox()
                     EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
             }
         }
+        else if (action == "loot_roll_pass")
+        {
+            Player* target = targetGuidLow ? ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow)) : nullptr;
+            PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
+            if (!ai)
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "no_bot_ai", "{}", followupPolicy);
+            }
+            else if (!bot->GetGroup() || !IsGroupedWithRealPlayer(bot)
+                || (target && target->GetGroup() != bot->GetGroup()))
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "not_in_same_group", "{}", followupPolicy);
+            }
+            else
+            {
+                uint32 const itemId = ExtractJsonUInt(actionArgs, "item_id");
+                uint32 const ttlSec = ExtractJsonUInt(actionArgs, "ttl_sec");
+                ai->RequestLootRollPass(itemId, ttlSec ? ttlSec : 30u);
+                ok = true;
+                EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "succeeded", "roll_pass_armed",
+                    Acore::StringFormat("{{\"item_id\":{}}}", itemId), followupPolicy);
+            }
+        }
+        else if (action == "share_quest")
+        {
+            Player* target = targetGuidLow ? ObjectAccessor::FindConnectedPlayer(
+                ObjectGuid::Create<HighGuid::Player>(targetGuidLow)) : nullptr;
+            char const* failCode = nullptr;
+            uint32 chosenQuestId = 0;
+            if (!target || !target->IsInWorld() || target->GetTeamId() != bot->GetTeamId() || !bot->GetSession())
+                failCode = "target_unavailable";
+            else if (!bot->GetGroup() || target->GetGroup() != bot->GetGroup())
+                failCode = "not_in_same_group";
+            else if (bot->GetMapId() != target->GetMapId() || bot->GetDistance(target) > 100.0f)
+                failCode = "target_too_far";
+            else if (target->GetDivider())
+                failCode = "target_busy_quest_share";
+            else
+            {
+                uint32 const reqQuestId = ExtractJsonUInt(actionArgs, "quest_id");
+                for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+                {
+                    uint32 const logQuest = bot->GetQuestSlotQuestId(slot);
+                    if (!logQuest || (reqQuestId != 0 && logQuest != reqQuestId))
+                        continue;
+                    Quest const* quest = sObjectMgr->GetQuestTemplate(logQuest);
+                    if (!quest || !quest->HasFlag(QUEST_FLAGS_SHARABLE))
+                        continue;
+                    if (!target->SatisfyQuestStatus(quest, false)
+                        || target->GetQuestStatus(logQuest) == QUEST_STATUS_COMPLETE
+                        || !target->CanTakeQuest(quest, false)
+                        || !target->SatisfyQuestLog(false))
+                        continue;
+                    chosenQuestId = logQuest;
+                    break;
+                }
+                if (!chosenQuestId)
+                {
+                    failCode = "no_shareable_quest";
+                }
+                else
+                {
+                    WorldPacket pkt(CMSG_PUSHQUESTTOPARTY, 4);
+                    pkt << chosenQuestId;
+                    WorldPackets::Quest::PushQuestToParty pushQuest(std::move(pkt));
+                    pushQuest.Read();
+                    bot->GetSession()->HandlePushQuestToParty(pushQuest);
+                    ok = true;
+                }
+            }
+            if (ok)
+            {
+                EmitAiSpeechAndEmote(bot, target, lang, replyChannel, msg, emoteText);
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "succeeded", "quest_shared",
+                    Acore::StringFormat("{{\"quest_id\":{}}}", chosenQuestId), followupPolicy);
+            }
+            else
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed",
+                    failCode ? failCode : "share_failed", "{}", followupPolicy);
+            }
+        }
+        else if (action == "set_busy_lease")
+        {
+            PlayerbotAI* ai = GET_PLAYERBOT_AI(bot);
+            if (!ai)
+            {
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "failed", "no_bot_ai", "{}", followupPolicy);
+            }
+            else
+            {
+                uint32 const durationSec = ExtractJsonUInt(actionArgs, "duration_sec");
+                ai->SetExternalBusyLease(durationSec);
+                ok = true;
+                RecordWorldActionResult(id, botGuidLow, targetGuidLow, action, "succeeded",
+                    durationSec > 0 ? "busy_lease_set" : "busy_lease_cleared",
+                    Acore::StringFormat("{{\"duration_sec\":{}}}", durationSec), followupPolicy);
+            }
+        }
         else if (action == "group_invite")
         {
             Player* target = ObjectAccessor::FindConnectedPlayer(
@@ -704,15 +850,74 @@ static void DeliverSoulcoreWorldOutbox()
             }
         }
 
-        CharacterDatabase.DirectExecute(
+        CharacterDatabase.Execute(
             "UPDATE llm_world_outbox SET status='{}', processed_at=NOW() WHERE id={}",
             ok ? "delivered" : "skipped", id);
     } while (rows->NextRow());
 }
+
+static void DeliverSoulcoreWorldOutbox()
+{
+    static time_t s_lastRun = 0;
+    time_t now = time(nullptr);
+    if (now == s_lastRun)
+        return;
+    s_lastRun = now;
+
+    if (now - _lastOutboxExpireSweep >= 15)
+    {
+        _lastOutboxExpireSweep = now;
+        CharacterDatabase.Execute(
+            "UPDATE llm_world_outbox "
+            "SET status = 'expired', processed_at = NOW() "
+            "WHERE status = 'pending' "
+            "AND deliver_at < DATE_SUB(NOW(), INTERVAL 90 SECOND)");
+    }
+
+    if (_worldOutboxQueryPending)
+        return;
+
+    _worldOutboxQueryPending = true;
+    _worldOutboxQueries.AddCallback(
+        CharacterDatabase.AsyncQuery(
+            "SELECT id, action_type, reply_channel, bot_guid, target_guid, message, emote_text, action_args, followup_policy "
+            "FROM llm_world_outbox "
+            "WHERE status = 'pending' AND deliver_at <= NOW() "
+            "ORDER BY priority ASC, id ASC LIMIT 6")
+        .WithCallback([](QueryResult rows)
+        {
+            _worldOutboxQueryPending = false;
+            ProcessSoulcoreWorldOutboxRows(std::move(rows));
+        }));
+}
+
+static void DeliverFetchedChatterMessage(QueryResult result);
+}
+
+void ProcessLLMDeliveryAsyncCallbacks()
+{
+    _worldOutboxQueries.ProcessReadyCallbacks();
+    _chatterDeliveryQueries.ProcessReadyCallbacks();
+    _expiredSweepQueries.ProcessReadyCallbacks();
+    _dropCleanupQueries.ProcessReadyCallbacks();
+}
+
+void ResetLLMDeliveryAsyncState()
+{
+    _handledWorldOutboxIds.clear();
+    _claimedChatterMsgIds.clear();
+    _retryBlockedMsgIds.clear();
+    _retryCountByMsgId.clear();
+    _lastOutboxExpireSweep = 0;
+    _lastExpiredDeliverySweep = 0;
+    _lastOutboxIdPrune = 0;
+    _lastChatterIdPrune = 0;
 }
 
 void DeliverPendingMessagesImpl()
 {
+    ProcessLLMDeliveryAsyncCallbacks();
+
     time_t now = time(nullptr);
     for (auto it = _sceneOriginalFacings.begin();
          it != _sceneOriginalFacings.end();)
@@ -727,19 +932,44 @@ void DeliverPendingMessagesImpl()
             ++it;
     }
 
-    static time_t sLastExpiredDeliverySweep = 0;
-    if (now - sLastExpiredDeliverySweep >= 15)
+    if (!_expiredSweepPending && now - _lastExpiredDeliverySweep >= 15)
     {
-        sLastExpiredDeliverySweep = now;
-        MarkUndeliveredMessagesBySelect(
-            "delivered = 0 AND deliver_at < DATE_SUB(NOW(), INTERVAL 60 SECOND)",
-            "expired_before_delivery",
-            true);
+        _lastExpiredDeliverySweep = now;
+        _expiredSweepPending = true;
+        _expiredSweepQueries.AddCallback(
+            CharacterDatabase.AsyncQuery(
+                "SELECT id FROM llm_chatter_messages "
+                "WHERE delivered = 0 AND deliver_at < DATE_SUB(NOW(), INTERVAL 60 SECOND) "
+                "ORDER BY id ASC LIMIT 500")
+            .WithCallback([](QueryResult res)
+            {
+                _expiredSweepPending = false;
+                if (sWorld->IsStopped() || !res)
+                    return;
+                std::string idList;
+                do
+                {
+                    if (!idList.empty())
+                        idList += ',';
+                    idList += std::to_string((*res)[0].Get<uint64>());
+                } while (res->NextRow());
+                if (!idList.empty())
+                {
+                    CharacterDatabase.Execute(
+                        "UPDATE llm_chatter_messages "
+                        "SET delivered = 1, delivered_at = NOW(), "
+                        "drop_reason = 'expired_before_delivery' "
+                        "WHERE id IN ({}) AND delivered = 0",
+                        idList);
+                }
+            }));
     }
 
     DeliverSoulcoreWorldOutbox();
 
-    QueryResult result;
+    if (_chatterDeliveryQueryPending)
+        return;
+
     // Rows due in the same second (a party conversation
     // clamped to one slot, or two producers) have no
     // defined order on deliver_at alone. m.id breaks the
@@ -751,90 +981,105 @@ void DeliverPendingMessagesImpl()
     // delivered late, gate the next line on the
     // previous line's actual delivered_at so the
     // conversation cannot bunch up afterward.
-    if (sLLMChatterConfig->_prioritySystemEnable
-        && sLLMChatterConfig
-               ->_priorityDeliveryOrderEnable)
-    {
-        // Ambient rows flow through llm_chatter_queue
-        // and therefore keep event_id = NULL.
-        // Treat them as lowest priority via COALESCE.
-        result = CharacterDatabase.Query(
-            "SELECT m.id, m.bot_guid, "
-            "m.bot_name, m.message, "
-            "m.channel, m.emote, m.action, "
-            "m.npc_spawn_id, m.player_guid, "
-            "m.sequence, m.event_id, e.zone_id, "
-            "m.group_id, m.delivery_policy, "
-            "m.delivery_reason, m.owner_subsystem, "
-            "m.addressee_player_guid, "
-            "m.addressee_bot_guid, "
-            "m.addressee_npc_spawn_id, "
-            "e.map_id, e.extra_data, e.event_type, "
-            "e.subject_guid "
-            "FROM llm_chatter_messages m "
-            "LEFT JOIN llm_chatter_events e "
-            "ON m.event_id = e.id "
-            "WHERE m.delivered = 0 "
-            "AND m.deliver_at <= NOW() "
-            "AND (m.channel NOT IN ('say', 'msay') "
-            "OR m.sequence = 0 "
-            "OR NOT EXISTS ("
-            "SELECT 1 FROM llm_chatter_messages p "
-            "WHERE p.event_id = m.event_id "
-            "AND p.sequence = m.sequence - 1 "
-            "AND (p.delivered = 0 "
-            "OR p.delivered_at IS NULL "
-            "OR TIMESTAMPDIFF(SECOND, "
-            "p.delivered_at, NOW()) < "
-            "TIMESTAMPDIFF(SECOND, "
-            "p.deliver_at, m.deliver_at)))) "
-            "ORDER BY COALESCE(e.priority, 0) "
-            "DESC, m.deliver_at ASC, m.id ASC LIMIT 1");
-    }
-    else
-    {
-        result = CharacterDatabase.Query(
-            "SELECT m.id, m.bot_guid, m.bot_name, "
-            "m.message, m.channel, m.emote, m.action, "
-            "m.npc_spawn_id, m.player_guid, "
-            "m.sequence, m.event_id, e.zone_id, "
-            "m.group_id, m.delivery_policy, "
-            "m.delivery_reason, m.owner_subsystem, "
-            "m.addressee_player_guid, "
-            "m.addressee_bot_guid, "
-            "m.addressee_npc_spawn_id, "
-            "e.map_id, e.extra_data, e.event_type, "
-            "e.subject_guid "
-            "FROM llm_chatter_messages m "
-            "LEFT JOIN llm_chatter_events e "
-            "ON m.event_id = e.id "
-            "WHERE m.delivered = 0 "
-            "AND m.deliver_at <= NOW() "
-            "AND (m.channel NOT IN ('say', 'msay') "
-            "OR m.sequence = 0 "
-            "OR NOT EXISTS ("
-            "SELECT 1 FROM llm_chatter_messages p "
-            "WHERE p.event_id = m.event_id "
-            "AND p.sequence = m.sequence - 1 "
-            "AND (p.delivered = 0 "
-            "OR p.delivered_at IS NULL "
-            "OR TIMESTAMPDIFF(SECOND, "
-            "p.delivered_at, NOW()) < "
-            "TIMESTAMPDIFF(SECOND, "
-            "p.deliver_at, m.deliver_at)))) "
-            "ORDER BY m.deliver_at ASC, m.id ASC LIMIT 1");
-    }
+    char const* selectSql =
+        (sLLMChatterConfig->_prioritySystemEnable
+            && sLLMChatterConfig->_priorityDeliveryOrderEnable)
+        ? "SELECT m.id, m.bot_guid, "
+          "m.bot_name, m.message, "
+          "m.channel, m.emote, m.action, "
+          "m.npc_spawn_id, m.player_guid, "
+          "m.sequence, m.event_id, e.zone_id, "
+          "m.group_id, m.delivery_policy, "
+          "m.delivery_reason, m.owner_subsystem, "
+          "m.addressee_player_guid, "
+          "m.addressee_bot_guid, "
+          "m.addressee_npc_spawn_id, "
+          "e.map_id, e.extra_data, e.event_type, "
+          "e.subject_guid "
+          "FROM llm_chatter_messages m "
+          "LEFT JOIN llm_chatter_events e "
+          "ON m.event_id = e.id "
+          "WHERE m.delivered = 0 "
+          "AND m.deliver_at <= NOW() "
+          "AND (m.channel NOT IN ('say', 'msay') "
+          "OR m.sequence = 0 "
+          "OR NOT EXISTS ("
+          "SELECT 1 FROM llm_chatter_messages p "
+          "WHERE p.event_id = m.event_id "
+          "AND p.sequence = m.sequence - 1 "
+          "AND (p.delivered = 0 "
+          "OR p.delivered_at IS NULL "
+          "OR TIMESTAMPDIFF(SECOND, "
+          "p.delivered_at, NOW()) < "
+          "TIMESTAMPDIFF(SECOND, "
+          "p.deliver_at, m.deliver_at)))) "
+          "ORDER BY COALESCE(e.priority, 0) "
+          "DESC, m.deliver_at ASC, m.id ASC LIMIT 1"
+        : "SELECT m.id, m.bot_guid, m.bot_name, "
+          "m.message, m.channel, m.emote, m.action, "
+          "m.npc_spawn_id, m.player_guid, "
+          "m.sequence, m.event_id, e.zone_id, "
+          "m.group_id, m.delivery_policy, "
+          "m.delivery_reason, m.owner_subsystem, "
+          "m.addressee_player_guid, "
+          "m.addressee_bot_guid, "
+          "m.addressee_npc_spawn_id, "
+          "e.map_id, e.extra_data, e.event_type, "
+          "e.subject_guid "
+          "FROM llm_chatter_messages m "
+          "LEFT JOIN llm_chatter_events e "
+          "ON m.event_id = e.id "
+          "WHERE m.delivered = 0 "
+          "AND m.deliver_at <= NOW() "
+          "AND (m.channel NOT IN ('say', 'msay') "
+          "OR m.sequence = 0 "
+          "OR NOT EXISTS ("
+          "SELECT 1 FROM llm_chatter_messages p "
+          "WHERE p.event_id = m.event_id "
+          "AND p.sequence = m.sequence - 1 "
+          "AND (p.delivered = 0 "
+          "OR p.delivered_at IS NULL "
+          "OR TIMESTAMPDIFF(SECOND, "
+          "p.delivered_at, NOW()) < "
+          "TIMESTAMPDIFF(SECOND, "
+          "p.deliver_at, m.deliver_at)))) "
+          "ORDER BY m.deliver_at ASC, m.id ASC LIMIT 1";
 
-    if (!result)
+    _chatterDeliveryQueryPending = true;
+    _chatterDeliveryQueries.AddCallback(
+        CharacterDatabase.AsyncQuery(selectSql)
+        .WithCallback([](QueryResult result)
+        {
+            _chatterDeliveryQueryPending = false;
+            DeliverFetchedChatterMessage(std::move(result));
+        }));
+}
+
+namespace
+{
+static void DeliverFetchedChatterMessage(QueryResult result)
+{
+    if (!result || sWorld->IsStopped())
         return;
+
+    time_t const now = time(nullptr);
+    PruneTimestampMap(_claimedChatterMsgIds, now, _lastChatterIdPrune);
+    PruneTimestampMap(_retryBlockedMsgIds, now, _lastChatterIdPrune);
 
     Field* fields = result->Fetch();
     uint32 messageId = fields[0].Get<uint32>();
 
-    // Claim the row immediately to prevent
-    // double-delivery on the next poll tick.
-    // Final delivered_at is set after send.
-    CharacterDatabase.DirectExecute(
+    if (auto it = _claimedChatterMsgIds.find(messageId);
+        it != _claimedChatterMsgIds.end() && it->second > now)
+        return;
+    if (auto it = _retryBlockedMsgIds.find(messageId);
+        it != _retryBlockedMsgIds.end() && it->second > now)
+        return;
+
+    // Claim the row immediately in memory + async DB to prevent
+    // double-delivery on the next poll tick even with multi-threaded DB workers.
+    _claimedChatterMsgIds[messageId] = now + 120;
+    CharacterDatabase.Execute(
         "UPDATE llm_chatter_messages "
         "SET delivered = 1, drop_reason = NULL "
         "WHERE id = {} AND delivered = 0",
@@ -2194,10 +2439,11 @@ void DeliverPendingMessagesImpl()
 
     if (sent)
     {
+        _retryCountByMsgId.erase(messageId);
         // A party row keeps its group_id only when that whole group
         // heard it, so readers of delivered rows by group (group
         // awareness) see exactly the attribution history got.
-        CharacterDatabase.DirectExecute(
+        CharacterDatabase.Execute(
             "UPDATE llm_chatter_messages "
             "SET delivered = 1, "
             "delivered_at = NOW(), "
@@ -2211,6 +2457,7 @@ void DeliverPendingMessagesImpl()
     }
     else if (botUnavailable)
     {
+        _retryCountByMsgId.erase(messageId);
         FinalizeDroppedMessage(
             messageId, eventId, sequence,
             eventType,
@@ -2220,28 +2467,40 @@ void DeliverPendingMessagesImpl()
     }
     else
     {
-        // Unclaim and reschedule for retry. The speech is
-        // worth another attempt; an action already acted out
-        // is not, so it is consumed here and the retry
-        // delivers the line on its own.
-        replyHold.Keep();
-        if (actionEmitted)
+        // Unclaim and reschedule for retry up to 5 attempts; cap prevents infinite queue loops.
+        uint8& retries = _retryCountByMsgId[messageId];
+        if (++retries > 5)
         {
-            CharacterDatabase.DirectExecute(
+            _retryCountByMsgId.erase(messageId);
+            FinalizeDroppedMessage(
+                messageId, eventId, sequence,
+                eventType, "max_retries_exceeded");
+        }
+        else
+        {
+            if (_retryCountByMsgId.size() > 1024)
+                _retryCountByMsgId.clear();
+            replyHold.Keep();
+            _claimedChatterMsgIds.erase(messageId);
+            _retryBlockedMsgIds[messageId] = now + 5;
+            if (actionEmitted)
+            {
+                CharacterDatabase.Execute(
+                    "UPDATE llm_chatter_messages "
+                    "SET action = NULL "
+                    "WHERE id = {}",
+                    messageId);
+            }
+
+            CharacterDatabase.Execute(
                 "UPDATE llm_chatter_messages "
-                "SET action = NULL "
+                "SET delivered = 0, "
+                "drop_reason = NULL, "
+                "deliver_at = DATE_ADD("
+                "NOW(), INTERVAL 5 SECOND) "
                 "WHERE id = {}",
                 messageId);
         }
-
-        CharacterDatabase.DirectExecute(
-            "UPDATE llm_chatter_messages "
-            "SET delivered = 0, "
-            "drop_reason = NULL, "
-            "deliver_at = DATE_ADD("
-            "NOW(), INTERVAL 5 SECOND) "
-            "WHERE id = {}",
-            messageId);
     }
 
     // After the greeting row is final, so the bridge can tell whether
@@ -2250,3 +2509,4 @@ void DeliverPendingMessagesImpl()
         && (sent || botUnavailable))
         SettleMeetGreetingFollowUp(eventId, sent);
 }
+} // namespace

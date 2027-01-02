@@ -193,7 +193,7 @@ static void MaybePersistBotTravelState(
             bool unchanged =
                 it->second.second == signature;
             bool freshEnough =
-                (now - it->second.first) < 60;
+                (now - it->second.first) < 300;
             if (checkedRecently
                 || (unchanged && freshEnough))
                 return;
@@ -216,6 +216,11 @@ static void RefreshGroupBotTravelStates(
 
     Group* group = player->GetGroup();
     if (!group || !GroupHasBots(group))
+        return;
+
+    // Only groups with a real human player have rows in llm_group_bot_traits;
+    // skip bot-only groups entirely to avoid ~98% zero-row UPDATE pressure.
+    if (IsPlayerBot(player) && !IsGroupedWithRealPlayer(player))
         return;
 
     uint32 groupId = group->GetGUID().GetCounter();
