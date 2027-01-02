@@ -920,14 +920,17 @@ public:
         if (!player)
             return;
 
-        // Soulcore: auto-join every real player & bot into their faction's "世界" channel
-        if (ChannelMgr* cMgr = ChannelMgr::forTeam(player->GetTeamId()))
-            if (Channel* worldCh = cMgr->GetJoinChannel("世界", 0))
-                if (!IsPlayerInChannel(player, worldCh))
-                    worldCh->JoinChannel(player, "");
-
         if (IsPlayerBot(player))
         {
+            // Soulcore: auto-join bots into their faction's "世界" channel.
+            // Real players join cleanly from the client after load (WarbandCamp / /join 世界)
+            // so server-side login pre-join does not race with ChatFrame init and trigger
+            // CHAT_PLAYER_ALREADY_MEMBER_NOTICE read-only channel deadlock.
+            if (ChannelMgr* cMgr = ChannelMgr::forTeam(player->GetTeamId()))
+                if (Channel* worldCh = cMgr->GetJoinChannel("世界", 0))
+                    if (!IsPlayerInChannel(player, worldCh))
+                        worldCh->JoinChannel(player, "");
+
             QueueLateBotRejoin(player);
             return;
         }
