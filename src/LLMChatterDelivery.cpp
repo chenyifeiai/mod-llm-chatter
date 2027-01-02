@@ -462,7 +462,7 @@ void FinalizeDroppedMessage(
             eventId, sequence))
         .WithCallback([eventId, sequence, cancelReason](QueryResult held)
         {
-            if (sWorld->IsStopped())
+            if (World::IsStopped())
                 return;
             if (held)
             {
@@ -552,7 +552,7 @@ static void EmitAiSpeechAndEmote(
 
 static void ProcessSoulcoreWorldOutboxRows(QueryResult rows)
 {
-    if (!rows || sWorld->IsStopped())
+    if (!rows || World::IsStopped())
         return;
 
     time_t const now = time(nullptr);
@@ -944,7 +944,7 @@ void DeliverPendingMessagesImpl()
             .WithCallback([](QueryResult res)
             {
                 _expiredSweepPending = false;
-                if (sWorld->IsStopped() || !res)
+                if (World::IsStopped() || !res)
                     return;
                 std::string idList;
                 do
@@ -1059,7 +1059,7 @@ namespace
 {
 static void DeliverFetchedChatterMessage(QueryResult result)
 {
-    if (!result || sWorld->IsStopped())
+    if (!result || World::IsStopped())
         return;
 
     time_t const now = time(nullptr);
